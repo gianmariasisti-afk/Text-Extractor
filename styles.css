@@ -103,7 +103,7 @@ body {
   font-size: 52px;
   font-weight: 700;
   letter-spacing: -0.035em;
-  color: #ff3b30;
+  color: var(--text);
   line-height: 1.05;
 }
 
