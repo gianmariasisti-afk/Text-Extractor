@@ -103,10 +103,7 @@ body {
   font-size: 52px;
   font-weight: 700;
   letter-spacing: -0.035em;
-  background: linear-gradient(180deg, var(--text), var(--text-secondary));
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  color: #ff3b30;
   line-height: 1.05;
 }
 
