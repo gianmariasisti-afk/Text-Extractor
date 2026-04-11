@@ -52,11 +52,17 @@ const previewSection = document.getElementById("previewSection");
 const processBtn = document.getElementById("processBtn");
 const exportBtn = document.getElementById("exportBtn");
 const clearBtn = document.getElementById("clearBtn");
-const langSelect = document.getElementById("langSelect");
 const paneStructured = document.getElementById("paneStructured");
 const paneJson = document.getElementById("paneJson");
 const panePlain = document.getElementById("panePlain");
 const tabs = document.querySelectorAll(".tab");
+const langModal = document.getElementById("langModal");
+const langModalBackdrop = document.getElementById("langModalBackdrop");
+const langModalCancel = document.getElementById("langModalCancel");
+const langButtons = document.querySelectorAll(".lang-btn");
+
+const LAST_LANG_KEY = "textExtractor.lastLang";
+const LANG_NAMES = { ita: "Italian", eng: "English", fra: "French", spa: "Spanish" };
 
 // --------- Drag & drop ---------
 ["dragenter", "dragover"].forEach((evt) =>
@@ -228,12 +234,49 @@ function formatBytes(n) {
   return (n / (1024 * 1024)).toFixed(1) + " MB";
 }
 
+// --------- Language modal ---------
+function showLangModal() {
+  const last = localStorage.getItem(LAST_LANG_KEY);
+  langButtons.forEach((b) => {
+    b.classList.toggle("last-used", b.dataset.lang === last);
+  });
+  langModal.hidden = false;
+  langModal.setAttribute("aria-hidden", "false");
+  const target = document.querySelector(".lang-btn.last-used") || langButtons[0];
+  setTimeout(() => target?.focus(), 60);
+}
+
+function hideLangModal() {
+  langModal.hidden = true;
+  langModal.setAttribute("aria-hidden", "true");
+}
+
+langButtons.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const lang = btn.dataset.lang;
+    localStorage.setItem(LAST_LANG_KEY, lang);
+    state.currentLang = lang;
+    hideLangModal();
+    startProcessing();
+  });
+});
+
+langModalCancel.addEventListener("click", hideLangModal);
+langModalBackdrop.addEventListener("click", hideLangModal);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !langModal.hidden) hideLangModal();
+});
+
 // --------- Processing pipeline ---------
-processBtn.addEventListener("click", async () => {
+processBtn.addEventListener("click", () => {
+  if (state.files.length === 0) return;
+  showLangModal();
+});
+
+async function startProcessing() {
   if (state.files.length === 0) return;
   processBtn.disabled = true;
   exportBtn.disabled = true;
-  state.currentLang = langSelect.value;
   state.results = [];
 
   for (const f of state.files) {
@@ -274,7 +317,7 @@ processBtn.addEventListener("click", async () => {
     previewSection.hidden = false;
     refreshPreview();
   }
-});
+}
 
 clearBtn.addEventListener("click", () => {
   for (const f of state.files) if (f.thumbUrl) URL.revokeObjectURL(f.thumbUrl);
