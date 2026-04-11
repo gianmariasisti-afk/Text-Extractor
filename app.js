@@ -1,6 +1,15 @@
 // Text Extractor — client-side OCR + structured JSON export
 // Runs entirely in the browser. No backend. No uploads.
 // Designed to work from file:// (double-click index.html) — no ES modules.
+//
+// Extension point: local-enhance.js (gitignored) can override
+// window.textExtractor.postProcess to add AI-based correction, analytics,
+// or any other post-OCR transformation. In the public build this hook is
+// a no-op and no API calls are made.
+window.textExtractor = window.textExtractor || {};
+if (typeof window.textExtractor.postProcess !== "function") {
+  window.textExtractor.postProcess = async (result) => result;
+}
 
 const pdfjsLib = window["pdfjs-dist/build/pdf"] || window.pdfjsLib;
 if (pdfjsLib && pdfjsLib.GlobalWorkerOptions) {
@@ -194,6 +203,8 @@ function statusLabel(f) {
       return `OCR ${Math.round(f.progress)}%`;
     case "rendering":
       return `Rendering ${Math.round(f.progress)}%`;
+    case "ai":
+      return f.progress ? `AI review ${Math.round(f.progress)}%` : "AI review…";
     case "done":
       return "Done";
     case "error":
@@ -230,9 +241,21 @@ processBtn.addEventListener("click", async () => {
       f.status = "reading";
       f.progress = 0;
       updateFileRow(f);
-      const result = f.type === "application/pdf"
+      let result = f.type === "application/pdf"
         ? await processPdf(f)
         : await processImage(f);
+
+      // Extension hook — if local-enhance.js has overridden this, it runs
+      // AI correction here. In the public build it is a no-op.
+      f.status = "ai";
+      f.progress = 0;
+      updateFileRow(f);
+      try {
+        result = await window.textExtractor.postProcess(result, f);
+      } catch (enhanceErr) {
+        console.warn("postProcess hook failed, using raw OCR result:", enhanceErr);
+      }
+
       f.result = result;
       f.status = "done";
       f.progress = 100;
@@ -635,3 +658,10 @@ exportBtn.addEventListener("click", () => {
   a.remove();
   URL.revokeObjectURL(url);
 });
+
+// --------- Expose internals to optional local enhancer ---------
+// Allows local-enhance.js (gitignored) to update UI progress and re-render
+// the preview after async post-processing. Harmless in the public build.
+window.textExtractor.updateEntry = updateFileRow;
+window.textExtractor.refreshPreview = refreshPreview;
+

@@ -28,3 +28,8 @@ node_modules/
 # Temporary / scratch
 tmp/
 *.tmp
+
+# Local-only files (never commit API keys or private enhancements)
+config.local.js
+local-enhance.js
+*.local.js
