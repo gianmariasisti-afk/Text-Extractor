@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Text Extractor</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="hero">
+      <div class="hero-badge">LLM-ready</div>
+      <h1>Text Extractor</h1>
+      <p class="subtitle">Turn images and PDFs into structured JSON your language model will actually understand.</p>
+    </header>
+
+    <section class="drop-card" id="dropZone">
+      <input type="file" id="fileInput" accept="image/*,application/pdf" multiple hidden />
+      <div class="drop-inner">
+        <div class="drop-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12" />
+            <path d="m7 8 5-5 5 5" />
+            <path d="M20 21H4a1 1 0 0 1-1-1v-4" />
+            <path d="M21 16v4a1 1 0 0 1-1 1" />
+          </svg>
+        </div>
+        <h2>Drop files here</h2>
+        <p>or <button type="button" class="link-btn" id="browseBtn">browse</button> — images or PDFs, up to any size</p>
+        <div class="format-chips">
+          <span>PNG</span>
+          <span>JPG</span>
+          <span>PDF</span>
+          <span>HEIC</span>
+          <span>WEBP</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="files-section" id="filesSection" hidden>
+      <div class="section-header">
+        <h3>Files</h3>
+        <div class="language-picker">
+          <label for="langSelect">OCR language</label>
+          <select id="langSelect">
+            <option value="eng">English</option>
+            <option value="ita">Italian</option>
+            <option value="fra">French</option>
+            <option value="deu">German</option>
+            <option value="spa">Spanish</option>
+            <option value="por">Portuguese</option>
+            <option value="eng+ita">English + Italian</option>
+            <option value="eng+fra">English + French</option>
+          </select>
+        </div>
+      </div>
+      <ul class="file-list" id="fileList"></ul>
+      <div class="actions">
+        <button type="button" class="btn-primary" id="processBtn">
+          <span class="btn-label">Extract text</span>
+        </button>
+        <button type="button" class="btn-secondary" id="exportBtn" disabled>
+          Export JSON
+        </button>
+        <button type="button" class="btn-ghost" id="clearBtn">Clear</button>
+      </div>
+    </section>
+
+    <section class="preview-section" id="previewSection" hidden>
+      <div class="section-header">
+        <h3>Preview</h3>
+        <div class="preview-tabs">
+          <button type="button" class="tab active" data-tab="structured">Structured</button>
+          <button type="button" class="tab" data-tab="json">JSON</button>
+          <button type="button" class="tab" data-tab="plain">Plain text</button>
+        </div>
+      </div>
+      <div class="preview-body">
+        <div class="preview-pane" id="paneStructured"></div>
+        <pre class="preview-pane" id="paneJson" hidden></pre>
+        <pre class="preview-pane" id="panePlain" hidden></pre>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>Runs entirely in your browser. Nothing is uploaded.</span>
+    </footer>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
