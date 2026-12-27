@@ -1,710 +1,1077 @@
-// Text Extractor — client-side OCR + structured JSON export
-// Runs entirely in the browser. No backend. No uploads.
-// Designed to work from file:// (double-click index.html) — no ES modules.
+// Text Extractor: photos of book pages → one document.
+// Runs in the browser, no backend. Classic scripts so index.html also opens
+// from file://. The text logic lives in book.js.
 //
 // Extension point: local-enhance.js (gitignored) can override
-// window.textExtractor.postProcess to add AI-based correction, analytics,
-// or any other post-OCR transformation. In the public build this hook is
-// a no-op and no API calls are made.
+// window.textExtractor.postProcess(result, entry) to correct each page after
+// OCR. The public build leaves it as a no-op and makes no API calls.
 window.textExtractor = window.textExtractor || {};
 if (typeof window.textExtractor.postProcess !== "function") {
   window.textExtractor.postProcess = async (result) => result;
 }
 
-const pdfjsLib = window["pdfjs-dist/build/pdf"] || window.pdfjsLib;
-if (pdfjsLib && pdfjsLib.GlobalWorkerOptions) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc =
-    "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-}
+const CDN = "https://cdn.jsdelivr.net/npm/";
+const LIBS = {
+  Tesseract: {
+    src: CDN + "tesseract.js@5.1.1/dist/tesseract.min.js",
+    integrity: "sha384-GJqSu7vueQ9qN0E9yLPb3Wtpd7OrgK8KmYzC8T1IysG1bcvxvIO4qtYR/D3A991F",
+  },
+  pdfjsLib: {
+    src: CDN + "pdfjs-dist@3.11.174/build/pdf.min.js",
+    integrity: "sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e",
+  },
+  HeicTo: {
+    src: CDN + "heic-to@1.6.7/dist/iife/heic-to.js",
+    integrity: "sha384-f0j56i/85T2+bZ9Y5sSaw7lvxHImEr3LuncAm2tNkfvJdhfcNBPj7ES//QWvXCYC",
+  },
+};
+const MAX_SIDE = 3000; // about 300 dpi for a book page
+const CHECK_BELOW = 80; // average OCR confidence that sends a page to review
+const FEW_WORDS = 12;
 
-const TESSERACT_URL = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
-
-// Load Tesseract.js lazily from CDN (UMD global `Tesseract`).
-let tesseractPromise = null;
-function loadTesseract() {
-  if (tesseractPromise) return tesseractPromise;
-  tesseractPromise = new Promise((resolve, reject) => {
-    if (window.Tesseract) return resolve(window.Tesseract);
-    const s = document.createElement("script");
-    s.src = TESSERACT_URL;
-    s.onload = () => resolve(window.Tesseract);
-    s.onerror = () => reject(new Error("Failed to load Tesseract.js"));
-    document.head.appendChild(s);
-  });
-  return tesseractPromise;
-}
+const $ = (id) => document.getElementById(id);
 
 // --------- State ---------
-const state = {
-  files: [], // {id, file, name, size, type, status, progress, result, thumbUrl}
-  results: [], // structured per-file outputs
-  worker: null,
-  currentLang: "eng",
-};
-
-// --------- DOM ---------
-const dropZone = document.getElementById("dropZone");
-const fileInput = document.getElementById("fileInput");
-const browseBtn = document.getElementById("browseBtn");
-const fileListEl = document.getElementById("fileList");
-const filesSection = document.getElementById("filesSection");
-const previewSection = document.getElementById("previewSection");
-const processBtn = document.getElementById("processBtn");
-const exportBtn = document.getElementById("exportBtn");
-const clearBtn = document.getElementById("clearBtn");
-const paneStructured = document.getElementById("paneStructured");
-const paneJson = document.getElementById("paneJson");
-const panePlain = document.getElementById("panePlain");
-const tabs = document.querySelectorAll(".tab");
-const langModal = document.getElementById("langModal");
-const langModalBackdrop = document.getElementById("langModalBackdrop");
-const langModalCancel = document.getElementById("langModalCancel");
-const langButtons = document.querySelectorAll(".lang-btn");
-
-const LAST_LANG_KEY = "textExtractor.lastLang";
-const LANG_NAMES = { ita: "Italian", eng: "English", fra: "French", spa: "Spanish" };
-
-// --------- Drag & drop ---------
-["dragenter", "dragover"].forEach((evt) =>
-  dropZone.addEventListener(evt, (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dropZone.classList.add("dragging");
-  })
-);
-["dragleave", "drop"].forEach((evt) =>
-  dropZone.addEventListener(evt, (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (evt === "dragleave" && e.target !== dropZone) return;
-    dropZone.classList.remove("dragging");
-  })
-);
-dropZone.addEventListener("drop", (e) => {
-  const dt = e.dataTransfer;
-  if (dt?.files?.length) addFiles(dt.files);
+// page: {id, name, thumb, status: waiting|reading|done|failed, progress, text,
+//        confidence, edited, approved, error, rev}
+// Photos stay in IndexedDB and are loaded one at a time, so a 400-page book
+// does not sit in memory.
+const defaults = () => ({
+  title: "",
+  author: "",
+  lang: localStorage.getItem("textExtractor.lastLang") || "eng",
+  layout: localStorage.getItem("textExtractor.layout") || "single",
+  markers: true,
+  order: [],
 });
-dropZone.addEventListener("click", (e) => {
-  if (e.target.closest("button")) return;
-  fileInput.click();
-});
-browseBtn.addEventListener("click", (e) => {
-  e.stopPropagation();
-  fileInput.click();
-});
-fileInput.addEventListener("change", (e) => {
-  if (e.target.files?.length) addFiles(e.target.files);
-  fileInput.value = "";
-});
+let book = defaults();
+let pages = [];
+let paused = false;
+let intake = null; // {done, total} while photos are being prepared
+let current = null; // page open in the viewer
+let view = "pages";
+const thumbUrls = new Map();
 
-// --------- File intake ---------
-function addFiles(fileList) {
-  const accepted = Array.from(fileList).filter((f) => {
-    return f.type.startsWith("image/") || f.type === "application/pdf";
-  });
-  if (accepted.length === 0) return;
-  for (const f of accepted) {
-    const id = crypto.randomUUID();
-    const entry = {
-      id,
-      file: f,
-      name: f.name,
-      size: f.size,
-      type: f.type,
-      status: "idle",
-      progress: 0,
-      result: null,
-      thumbUrl: f.type.startsWith("image/") ? URL.createObjectURL(f) : null,
-    };
-    state.files.push(entry);
-  }
-  renderFileList();
-  filesSection.hidden = false;
-}
-
-function removeFile(id) {
-  const idx = state.files.findIndex((f) => f.id === id);
-  if (idx === -1) return;
-  const [removed] = state.files.splice(idx, 1);
-  if (removed.thumbUrl) URL.revokeObjectURL(removed.thumbUrl);
-  state.results = state.results.filter((r) => r._id !== id);
-  renderFileList();
-  if (state.files.length === 0) {
-    filesSection.hidden = true;
-    previewSection.hidden = true;
-    exportBtn.disabled = true;
-  } else {
-    refreshPreview();
-  }
-}
-
-function renderFileList() {
-  fileListEl.innerHTML = "";
-  for (const f of state.files) {
-    const li = document.createElement("li");
-    li.className = "file-item";
-    li.dataset.id = f.id;
-
-    const thumb = document.createElement("div");
-    thumb.className = "file-thumb";
-    if (f.thumbUrl) {
-      const img = document.createElement("img");
-      img.src = f.thumbUrl;
-      thumb.appendChild(img);
-    } else {
-      thumb.textContent = "PDF";
-    }
-
-    const meta = document.createElement("div");
-    meta.className = "file-meta";
-    const name = document.createElement("div");
-    name.className = "file-name";
-    name.textContent = f.name;
-    const sub = document.createElement("div");
-    sub.className = "file-sub";
-    sub.textContent = formatBytes(f.size) + " · " + (f.type || "unknown");
-    meta.appendChild(name);
-    meta.appendChild(sub);
-
-    const status = document.createElement("div");
-    status.className = "file-status " + statusClass(f.status);
-    status.textContent = statusLabel(f);
-
-    const remove = document.createElement("button");
-    remove.className = "file-remove";
-    remove.type = "button";
-    remove.innerHTML = "&times;";
-    remove.title = "Remove";
-    remove.addEventListener("click", (e) => {
-      e.stopPropagation();
-      removeFile(f.id);
-    });
-
-    const progress = document.createElement("div");
-    progress.className = "file-progress";
-    progress.style.width = (f.progress || 0) + "%";
-
-    li.appendChild(thumb);
-    li.appendChild(meta);
-    li.appendChild(status);
-    li.appendChild(remove);
-    li.appendChild(progress);
-    fileListEl.appendChild(li);
-  }
-}
-
-function statusClass(s) {
-  if (s === "done") return "done";
-  if (s === "error") return "error";
-  if (s === "idle") return "idle";
+const isRead = (p) => p.status === "done";
+const wordCount = (p) => BookText.countWords(p.text || "");
+function checkReason(p) {
+  if (!isRead(p) || p.approved || p.edited) return "";
+  if (wordCount(p) < FEW_WORDS) return "Almost no text was found. It may be a blank page, or the photo may be sideways.";
+  if (p.confidence < CHECK_BELOW) return `Parts of this page were hard to read (${p.confidence}% confidence). Compare the text with the photo.`;
   return "";
 }
-function statusLabel(f) {
-  switch (f.status) {
-    case "idle":
-      return "Ready";
-    case "reading":
-      return "Reading…";
-    case "ocr":
-      return `OCR ${Math.round(f.progress)}%`;
-    case "rendering":
-      return `Rendering ${Math.round(f.progress)}%`;
-    case "ai":
-      return f.progress ? `AI review ${Math.round(f.progress)}%` : "AI review…";
-    case "done":
-      return "Done";
-    case "error":
-      return "Error";
-    default:
-      return "";
+
+// --------- Storage ---------
+const memoryPhotos = new Map(); // fallback when IndexedDB is unavailable
+let db = null;
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("textExtractor", 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("book");
+      req.result.createObjectStore("pages", { keyPath: "id" });
+      req.result.createObjectStore("photos");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function transact(stores, mode, work) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    const req = work(tx);
+    tx.oncomplete = () => resolve(req?.result);
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+
+function storageFailed(err) {
+  console.error(err);
+  notice("This browser cannot save your book (storage is full or blocked). Keep this tab open and download the document before closing it.");
+}
+
+async function write(stores, work) {
+  if (!db) return;
+  try {
+    await transact(stores, "readwrite", work);
+  } catch (err) {
+    storageFailed(err);
   }
 }
 
-function updateFileRow(f) {
-  const li = fileListEl.querySelector(`[data-id="${f.id}"]`);
-  if (!li) return;
-  li.querySelector(".file-status").textContent = statusLabel(f);
-  li.querySelector(".file-status").className = "file-status " + statusClass(f.status);
-  li.querySelector(".file-progress").style.width = (f.progress || 0) + "%";
+function record(p) {
+  const { progress, ...rest } = p;
+  return { ...rest, status: p.status === "reading" ? "waiting" : p.status };
 }
-
-function formatBytes(n) {
-  if (n < 1024) return n + " B";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-  return (n / (1024 * 1024)).toFixed(1) + " MB";
+function saveBook() {
+  book.order = pages.map((p) => p.id);
+  return write(["book"], (tx) => void tx.objectStore("book").put(book, "current"));
 }
+const savePage = (p) => write(["pages"], (tx) => void tx.objectStore("pages").put(record(p)));
 
-// --------- Language modal ---------
-function showLangModal() {
-  const last = localStorage.getItem(LAST_LANG_KEY);
-  langButtons.forEach((b) => {
-    b.classList.toggle("last-used", b.dataset.lang === last);
-  });
-  langModal.hidden = false;
-  langModal.setAttribute("aria-hidden", "false");
-  const target = document.querySelector(".lang-btn.last-used") || langButtons[0];
-  setTimeout(() => target?.focus(), 60);
-}
-
-function hideLangModal() {
-  langModal.hidden = true;
-  langModal.setAttribute("aria-hidden", "true");
-}
-
-langButtons.forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const lang = btn.dataset.lang;
-    localStorage.setItem(LAST_LANG_KEY, lang);
-    state.currentLang = lang;
-    hideLangModal();
-    startProcessing();
-  });
-});
-
-langModalCancel.addEventListener("click", hideLangModal);
-langModalBackdrop.addEventListener("click", hideLangModal);
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !langModal.hidden) hideLangModal();
-});
-
-// --------- Processing pipeline ---------
-processBtn.addEventListener("click", () => {
-  if (state.files.length === 0) return;
-  showLangModal();
-});
-
-async function startProcessing() {
-  if (state.files.length === 0) return;
-  processBtn.disabled = true;
-  exportBtn.disabled = true;
-  state.results = [];
-
-  for (const f of state.files) {
+async function savePhoto(p, photo) {
+  if (db) {
     try {
-      f.status = "reading";
-      f.progress = 0;
-      updateFileRow(f);
-      let result = f.type === "application/pdf"
-        ? await processPdf(f)
-        : await processImage(f);
-
-      // Extension hook — if local-enhance.js has overridden this, it runs
-      // AI correction here. In the public build it is a no-op.
-      f.status = "ai";
-      f.progress = 0;
-      updateFileRow(f);
-      try {
-        result = await window.textExtractor.postProcess(result, f);
-      } catch (enhanceErr) {
-        console.warn("postProcess hook failed, using raw OCR result:", enhanceErr);
-      }
-
-      f.result = result;
-      f.status = "done";
-      f.progress = 100;
-      updateFileRow(f);
-      state.results.push({ ...result, _id: f.id });
+      await transact(["pages", "photos"], "readwrite", (tx) => {
+        tx.objectStore("pages").put(record(p));
+        tx.objectStore("photos").put(photo, p.id);
+      });
+      memoryPhotos.delete(p.id);
+      return;
     } catch (err) {
-      console.error(err);
-      f.status = "error";
-      updateFileRow(f);
+      storageFailed(err);
     }
   }
-
-  processBtn.disabled = false;
-  if (state.results.length > 0) {
-    exportBtn.disabled = false;
-    previewSection.hidden = false;
-    refreshPreview();
-  }
+  memoryPhotos.set(p.id, photo);
 }
-
-clearBtn.addEventListener("click", () => {
-  for (const f of state.files) if (f.thumbUrl) URL.revokeObjectURL(f.thumbUrl);
-  state.files = [];
-  state.results = [];
-  fileListEl.innerHTML = "";
-  filesSection.hidden = true;
-  previewSection.hidden = true;
-  exportBtn.disabled = true;
-});
-
-// --------- Image processing ---------
-async function processImage(entry) {
-  const Tesseract = await loadTesseract();
-  entry.status = "ocr";
-  updateFileRow(entry);
-
-  const { data } = await Tesseract.recognize(entry.file, state.currentLang, {
-    logger: (m) => {
-      if (m.status === "recognizing text") {
-        entry.progress = m.progress * 100;
-        updateFileRow(entry);
-      }
-    },
+async function loadPhoto(id) {
+  return memoryPhotos.get(id) || (db && (await transact(["photos"], "readonly", (tx) => tx.objectStore("photos").get(id))));
+}
+function erasePage(id) {
+  memoryPhotos.delete(id);
+  return write(["pages", "photos"], (tx) => {
+    tx.objectStore("pages").delete(id);
+    tx.objectStore("photos").delete(id);
   });
-
-  const blocks = extractStructureFromTesseract(data, 1);
-  return buildResult(entry, [data], blocks, "image", 1);
 }
 
-// --------- PDF processing ---------
-async function processPdf(entry) {
-  const arrayBuf = await entry.file.arrayBuffer();
-  const pdf = await pdfjsLib.getDocument({ data: arrayBuf }).promise;
-  const pageCount = pdf.numPages;
+// --------- Libraries, loaded on first use ---------
+const loading = {};
+function lib(name) {
+  loading[name] ||= new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    Object.assign(s, { ...LIBS[name], crossOrigin: "anonymous" });
+    s.onload = () => resolve(window[name]);
+    s.onerror = () => {
+      delete loading[name];
+      s.remove();
+      reject(new Error("Could not load the reading software. Check your connection."));
+    };
+    document.head.appendChild(s);
+  });
+  return loading[name];
+}
 
-  const allBlocks = [];
-  const allOcrData = [];
-  let usedOcr = false;
+// --------- Images ---------
+const isPdf = (f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+// Several browsers report an empty type for HEIC.
+const isHeic = (f) => /hei[cf]/i.test(f.type) || /\.hei[cf]$/i.test(f.name);
+const isImage = (f) => f.type.startsWith("image/") || isHeic(f);
 
-  for (let p = 1; p <= pageCount; p++) {
-    entry.progress = ((p - 1) / pageCount) * 100;
-    entry.status = "reading";
-    updateFileRow(entry);
+function makeCanvas(w, h) {
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(w));
+  c.height = Math.max(1, Math.round(h));
+  return c;
+}
+const toJpeg = (canvas, quality) =>
+  new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Image too large for this browser"))), "image/jpeg", quality)
+  );
 
-    const page = await pdf.getPage(p);
+async function decode(file) {
+  try {
+    return await createImageBitmap(file, { imageOrientation: "from-image" });
+  } catch (err) {
+    if (!isHeic(file)) throw err;
+    const HeicTo = await lib("HeicTo");
+    return createImageBitmap(await HeicTo({ blob: file, type: "image/jpeg", quality: 0.92 }));
+  }
+}
 
-    // First: try native text extraction.
-    const textContent = await page.getTextContent();
-    const nativeText = textContent.items.map((it) => it.str).join(" ").trim();
+// Draws a region of the source, scaled to fit max, turned by quarter turns.
+function draw(src, { x = 0, y = 0, w = src.width, h = src.height, max = MAX_SIDE, turns = 0 } = {}) {
+  const k = Math.min(1, max / Math.max(w, h));
+  const dw = w * k;
+  const dh = h * k;
+  const c = turns % 2 ? makeCanvas(dh, dw) : makeCanvas(dw, dh);
+  const ctx = c.getContext("2d");
+  ctx.imageSmoothingQuality = "high";
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate((turns * Math.PI) / 2);
+  ctx.drawImage(src, x, y, w, h, -dw / 2, -dh / 2, dw, dh);
+  return c;
+}
 
-    if (nativeText.length > 40) {
-      // Treat as a native-text PDF page: extract with layout from items.
-      const blocks = extractStructureFromPdfText(textContent, p);
-      allBlocks.push(...blocks);
-    } else {
-      // Scanned page → render + OCR.
-      usedOcr = true;
-      entry.status = "rendering";
-      updateFileRow(entry);
-      const viewport = page.getViewport({ scale: 2.0 });
-      const canvas = document.createElement("canvas");
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      const ctx = canvas.getContext("2d");
-      await page.render({ canvasContext: ctx, viewport }).promise;
-
-      const Tesseract = await loadTesseract();
-      entry.status = "ocr";
-      updateFileRow(entry);
-      const { data } = await Tesseract.recognize(canvas, state.currentLang, {
-        logger: (m) => {
-          if (m.status === "recognizing text") {
-            const pageFrac = (p - 1 + m.progress) / pageCount;
-            entry.progress = pageFrac * 100;
-            updateFileRow(entry);
-          }
-        },
-      });
-      allOcrData.push(data);
-      const blocks = extractStructureFromTesseract(data, p);
-      allBlocks.push(...blocks);
+// Evens out shadows: estimates the paper's brightness around each point and
+// divides by it, giving dark text on uniform white.
+function flatten(canvas) {
+  const { width: W, height: H } = canvas;
+  const cell = Math.max(8, Math.round(Math.max(W, H) / 90));
+  const sw = Math.ceil(W / cell);
+  const sh = Math.ceil(H / cell);
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const image = ctx.getImageData(0, 0, W, H);
+  const d = image.data;
+  const grey = new Uint8ClampedArray(W * H);
+  let paper = new Float32Array(sw * sh);
+  for (let y = 0, i = 0; y < H; y++) {
+    const row = ((y / cell) | 0) * sw;
+    for (let x = 0; x < W; x++, i++) {
+      const g = d[i * 4] * 0.3 + d[i * 4 + 1] * 0.59 + d[i * 4 + 2] * 0.11;
+      grey[i] = g;
+      const s = row + ((x / cell) | 0);
+      if (g > paper[s]) paper[s] = g;
     }
+  }
+  // Average the per-cell maxima so single bright pixels do not dominate.
+  const smooth = new Float32Array(sw * sh);
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      let sum = 0;
+      let n = 0;
+      for (let v = Math.max(0, y - 1); v <= Math.min(sh - 1, y + 1); v++)
+        for (let u = Math.max(0, x - 1); u <= Math.min(sw - 1, x + 1); u++, n++) sum += paper[v * sw + u];
+      smooth[y * sw + x] = sum / n;
+    }
+  }
+  paper = smooth;
+  for (let y = 0, i = 0; y < H; y++) {
+    const fy = Math.min(sh - 1, Math.max(0, y / cell - 0.5));
+    const y0 = fy | 0;
+    const y1 = Math.min(sh - 1, y0 + 1);
+    const ty = fy - y0;
+    for (let x = 0; x < W; x++, i++) {
+      const fx = Math.min(sw - 1, Math.max(0, x / cell - 0.5));
+      const x0 = fx | 0;
+      const x1 = Math.min(sw - 1, x0 + 1);
+      const tx = fx - x0;
+      const bg =
+        (paper[y0 * sw + x0] * (1 - tx) + paper[y0 * sw + x1] * tx) * (1 - ty) +
+        (paper[y1 * sw + x0] * (1 - tx) + paper[y1 * sw + x1] * tx) * ty;
+      d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = (grey[i] / Math.max(bg, 24)) * 262;
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+  return canvas;
+}
+
+// The gutter of a two-page photo: the emptiest band near the middle.
+function findGutter(src) {
+  const c = flatten(draw(src, { max: 900 }));
+  const { width: W, height: H } = c;
+  const d = c.getContext("2d").getImageData(0, 0, W, H).data;
+  const ink = new Float32Array(W);
+  for (let y = Math.round(H * 0.1); y < H * 0.9; y++)
+    for (let x = 0; x < W; x++) if (d[(y * W + x) * 4] < 150) ink[x]++;
+  const half = Math.round(W * 0.015);
+  let best = W / 2;
+  let bestCost = Infinity;
+  for (let x = Math.round(W * 0.38); x <= W * 0.62; x++) {
+    let cost = 0;
+    for (let k = -half; k <= half; k++) cost += ink[x + k];
+    cost = cost / (2 * half + 1) + (Math.abs(x - W / 2) / W) * H * 0.1;
+    if (cost < bestCost) {
+      bestCost = cost;
+      best = x;
+    }
+  }
+  return best / W;
+}
+
+function halves(src) {
+  const cut = Math.round(src.width * findGutter(src));
+  return [draw(src, { w: cut }), draw(src, { x: cut, w: src.width - cut })];
+}
+
+// --------- Adding pages ---------
+const newId = () =>
+  crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2);
+
+async function addPage(canvas, name, extra = {}, at = Infinity) {
+  const run = generation;
+  const page = {
+    id: newId(), name, status: "waiting", progress: 0, text: "", confidence: 0,
+    edited: false, approved: false, error: "", rev: 0,
+    thumb: await toJpeg(draw(canvas, { max: 360 }), 0.75),
+    ...extra,
+  };
+  await savePhoto(page, await toJpeg(canvas, 0.85));
+  if (run !== generation) return erasePage(page.id); // a new book started meanwhile
+  pages.splice(Math.min(at, pages.length), 0, page);
+  await saveBook();
+  renderGrid();
+  read();
+}
+
+async function addPdf(file) {
+  const pdfjs = await lib("pdfjsLib");
+  pdfjs.GlobalWorkerOptions.workerSrc = CDN + "pdfjs-dist@3.11.174/build/pdf.worker.min.js";
+  // isEvalSupported: false closes CVE-2024-4367 (code execution from a crafted PDF).
+  const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise;
+  const run = generation;
+  intake.total += pdf.numPages - 1;
+  for (let n = 1; n <= pdf.numPages && run === generation; n++) {
+    const page = await pdf.getPage(n);
+    const base = page.getViewport({ scale: 1 });
+    const native = BookText.fromPdfItems((await page.getTextContent()).items);
+    const hasText = native.length > 40;
+    const side = hasText ? 1600 : MAX_SIDE;
+    const viewport = page.getViewport({ scale: Math.min(4, side / Math.max(base.width, base.height)) });
+    const canvas = makeCanvas(viewport.width, viewport.height);
+    await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+    const name = `${file.name}, page ${n}`;
+    await addPage(canvas, name, hasText ? { status: "done", text: native, confidence: 100, approved: true } : {});
     page.cleanup();
+    if (n < pdf.numPages && intake) intake.done++;
+    renderStatus();
   }
-
-  return buildResult(entry, allOcrData, allBlocks, usedOcr ? "pdf-ocr" : "pdf-native", pageCount);
+  pdf.destroy();
 }
 
-// --------- Structure extraction: Tesseract ---------
-function extractStructureFromTesseract(data, pageNum) {
-  // data.blocks → data.paragraphs → lines → words (all with bbox, confidence)
-  const blocks = [];
-  if (!data.blocks || data.blocks.length === 0) {
-    // Fallback: single paragraph from data.text
-    if (data.text && data.text.trim()) {
-      blocks.push({
-        type: "paragraph",
-        text: data.text.trim(),
-        page: pageNum,
-        confidence: Math.round(data.confidence ?? 0),
-      });
-    }
-    return blocks;
+// Photos wait for the saved book to load, or they would be stored nowhere.
+let markReady;
+let intakeQueue = new Promise((resolve) => (markReady = resolve));
+function addFiles(list) {
+  const files = Array.from(list).filter((f) => isImage(f) || isPdf(f));
+  const skipped = list.length - files.length;
+  if (skipped) toast(`${skipped} ${skipped === 1 ? "file was" : "files were"} skipped: only photos and PDFs can be read.`);
+  if (!files.length) return;
+  // Camera names follow shooting order. Phones that name every photo
+  // "image.jpg" keep the order in which they were picked.
+  if (new Set(files.map((f) => f.name)).size === files.length) {
+    files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   }
-
-  // Compute median line height across the whole document for heading detection.
-  const lineHeights = [];
-  for (const blk of data.blocks) {
-    for (const par of blk.paragraphs || []) {
-      for (const line of par.lines || []) {
-        const h = line.bbox ? line.bbox.y1 - line.bbox.y0 : 0;
-        if (h > 0) lineHeights.push(h);
+  navigator.storage?.persist?.().catch(() => {});
+  intake ||= { done: 0, total: 0 };
+  intake.total += files.length;
+  const target = generation;
+  intakeQueue = intakeQueue.then(async () => {
+    const failed = [];
+    for (const f of files) {
+      if (target !== generation) return;
+      try {
+        if (isPdf(f)) await addPdf(f);
+        else {
+          const src = await decode(f);
+          if (book.layout === "spread" && src.width > src.height) {
+            for (const half of halves(src)) await addPage(half, f.name);
+          } else await addPage(draw(src), f.name);
+          src.close();
+        }
+      } catch (err) {
+        console.error(f.name, err);
+        failed.push(f.name);
       }
+      if (intake) intake.done++;
+      renderStatus();
     }
-  }
-  const medianHeight = median(lineHeights) || 0;
-
-  for (const blk of data.blocks) {
-    for (const par of blk.paragraphs || []) {
-      if (!par.lines || par.lines.length === 0) continue;
-      const paraText = par.lines.map((l) => l.text.trim()).join(" ").trim();
-      if (!paraText) continue;
-      const avgConf = Math.round(
-        par.lines.reduce((s, l) => s + (l.confidence || 0), 0) / par.lines.length
-      );
-
-      // Heading heuristic: single short line, significantly taller than median.
-      const firstLine = par.lines[0];
-      const firstH = firstLine.bbox ? firstLine.bbox.y1 - firstLine.bbox.y0 : 0;
-      const isShort = par.lines.length === 1 && paraText.length < 90;
-      const isTall = medianHeight > 0 && firstH > medianHeight * 1.35;
-
-      if (isShort && isTall) {
-        const level = firstH > medianHeight * 1.75 ? 1 : 2;
-        blocks.push({
-          type: "heading",
-          level,
-          text: paraText,
-          page: pageNum,
-          confidence: avgConf,
-        });
-        continue;
-      }
-
-      // List detection: all lines begin with a bullet / number.
-      const listPattern = /^(\s*[-•·*▪●]|\s*\d+[.)]|\s*[a-zA-Z][.)])\s+/;
-      const allLinesBulleted = par.lines.every((l) => listPattern.test(l.text));
-      if (allLinesBulleted && par.lines.length >= 2) {
-        blocks.push({
-          type: "list",
-          items: par.lines.map((l) => l.text.replace(listPattern, "").trim()),
-          page: pageNum,
-          confidence: avgConf,
-        });
-        continue;
-      }
-
-      blocks.push({
-        type: "paragraph",
-        text: paraText,
-        page: pageNum,
-        confidence: avgConf,
-      });
-    }
-  }
-  return blocks;
-}
-
-// --------- Structure extraction: PDF native text ---------
-function extractStructureFromPdfText(textContent, pageNum) {
-  // textContent.items: {str, transform, height, width, fontName, hasEOL}
-  const lines = [];
-  let current = { text: "", maxHeight: 0, y: null };
-  for (const it of textContent.items) {
-    const y = it.transform[5];
-    const h = it.height || Math.abs(it.transform[3]) || 0;
-    if (current.y === null) current.y = y;
-    if (Math.abs(y - current.y) > 2 || it.hasEOL) {
-      if (current.text.trim()) lines.push(current);
-      current = { text: "", maxHeight: h, y };
-    }
-    current.text += it.str;
-    if (h > current.maxHeight) current.maxHeight = h;
-  }
-  if (current.text.trim()) lines.push(current);
-
-  if (lines.length === 0) return [];
-
-  const heights = lines.map((l) => l.maxHeight).filter((h) => h > 0);
-  const medianH = median(heights) || 0;
-
-  const blocks = [];
-  let buffer = [];
-
-  const flushParagraph = () => {
-    if (buffer.length === 0) return;
-    const text = buffer.map((l) => l.text.trim()).join(" ").trim();
-    if (text) blocks.push({ type: "paragraph", text, page: pageNum, confidence: 100 });
-    buffer = [];
-  };
-
-  for (const line of lines) {
-    const text = line.text.trim();
-    if (!text) {
-      flushParagraph();
-      continue;
-    }
-    const isTall = medianH > 0 && line.maxHeight > medianH * 1.3;
-    const isShort = text.length < 90;
-    if (isTall && isShort) {
-      flushParagraph();
-      const level = line.maxHeight > medianH * 1.7 ? 1 : 2;
-      blocks.push({ type: "heading", level, text, page: pageNum, confidence: 100 });
-      continue;
-    }
-    const listPattern = /^([-•·*▪●]|\d+[.)]|[a-zA-Z][.)])\s+/;
-    if (listPattern.test(text)) {
-      flushParagraph();
-      // collect consecutive list lines
-      const last = blocks[blocks.length - 1];
-      const item = text.replace(listPattern, "").trim();
-      if (last && last.type === "list" && last.page === pageNum) {
-        last.items.push(item);
-      } else {
-        blocks.push({ type: "list", items: [item], page: pageNum, confidence: 100 });
-      }
-      continue;
-    }
-    buffer.push(line);
-  }
-  flushParagraph();
-  return blocks;
-}
-
-function median(arr) {
-  if (!arr || arr.length === 0) return 0;
-  const sorted = [...arr].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-// --------- Build JSON result ---------
-function buildResult(entry, ocrDataArr, blocks, sourceType, pageCount) {
-  const confidences = blocks.map((b) => b.confidence).filter((c) => typeof c === "number");
-  const avgConf =
-    confidences.length > 0
-      ? Math.round(confidences.reduce((s, c) => s + c, 0) / confidences.length)
-      : null;
-
-  const plainText = blocks
-    .map((b) => {
-      if (b.type === "heading") return "\n" + b.text + "\n";
-      if (b.type === "list") return b.items.map((i) => "• " + i).join("\n");
-      return b.text;
-    })
-    .join("\n\n")
-    .trim();
-
-  return {
-    source: entry.name,
-    type: sourceType,
-    metadata: {
-      pages: pageCount,
-      fileSizeBytes: entry.size,
-      mimeType: entry.type,
-      extractedAt: new Date().toISOString(),
-      ocrEngine: ocrDataArr.length > 0 ? "tesseract.js@5" : "pdfjs-native",
-      language: state.currentLang,
-      averageConfidence: avgConf,
-      blockCount: blocks.length,
-    },
-    content: blocks,
-    plainText,
-  };
-}
-
-// --------- Preview ---------
-tabs.forEach((tab) => {
-  tab.addEventListener("click", () => {
-    tabs.forEach((t) => t.classList.remove("active"));
-    tab.classList.add("active");
-    const target = tab.dataset.tab;
-    paneStructured.hidden = target !== "structured";
-    paneJson.hidden = target !== "json";
-    panePlain.hidden = target !== "plain";
+    if (intake && intake.done >= intake.total) intake = null;
+    if (failed.length) notice(`Could not open ${failed.length === 1 ? "this file" : failed.length + " files"}: ${failed.join(", ")}. Try again, or save as JPG first.`);
+    renderAll();
   });
+  renderAll();
+}
+
+// --------- Reading (OCR) ---------
+let generation = 0; // changes when a new book starts, so late results are dropped
+let lanes = [];
+let wakeLock = null;
+
+function laneCount() {
+  if (matchMedia("(pointer: coarse)").matches) return 1; // phones run out of memory
+  return Math.max(1, Math.min(3, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+}
+
+function read() {
+  if (paused) return;
+  // Each new lane claims a waiting page before runLane first yields.
+  while (lanes.length < laneCount() && pages.some((p) => p.status === "waiting")) {
+    const lane = { worker: null, lang: null, page: null };
+    lanes.push(lane);
+    runLane(lane);
+  }
+}
+
+async function runLane(lane) {
+  keepAwake(true);
+  let page;
+  while (!paused && (page = pages.find((p) => p.status === "waiting"))) {
+    page.status = "reading";
+    page.progress = 0;
+    lane.page = page;
+    const { rev } = page;
+    const run = generation;
+    const stale = () => run !== generation || page.rev !== rev || !pages.includes(page);
+    updatePage(page);
+    try {
+      const lang = book.lang;
+      if (lane.lang !== lang) {
+        await lane.worker?.terminate();
+        lane.worker = null;
+        lane.lang = null;
+        const Tesseract = await lib("Tesseract");
+        lane.worker = await Tesseract.createWorker(lang, 1, {
+          logger: (m) => {
+            if (m.status !== "recognizing text" || !lane.page) return;
+            lane.page.progress = m.progress;
+            updateTile(lane.page);
+          },
+          errorHandler: (e) => console.warn("Tesseract:", e),
+        });
+        lane.lang = lang;
+      }
+      const photo = await loadPhoto(page.id);
+      if (!photo) throw new Error("The photo is no longer stored on this device.");
+      const bitmap = await createImageBitmap(photo);
+      let { text, confidence } = await recognize(lane, draw(bitmap));
+      const turns = readsWell(text, confidence) ? 0 : await findTurns(lane, bitmap);
+      if (turns && !stale()) {
+        // A sideways photo: store it upright and queue it again.
+        const upright = draw(bitmap, { turns });
+        if (book.layout === "spread" && upright.width > upright.height) {
+          const [left, right] = halves(upright);
+          await changePhoto(page, left);
+          await addPage(right, page.name, {}, pages.indexOf(page) + 1);
+        } else await changePhoto(page, upright);
+      }
+      bitmap.close();
+      if (stale()) continue;
+      text = await enhance(page, photo, text, confidence, lang);
+      if (stale()) continue;
+      Object.assign(page, { status: "done", text, confidence, edited: false, approved: false, error: "" });
+    } catch (err) {
+      console.error(page.name, err);
+      if (stale()) continue;
+      Object.assign(page, { status: "failed", error: err?.message || String(err) });
+      // Rebuild the worker in case it is the part that broke.
+      lane.worker?.terminate();
+      lane.worker = lane.lang = null;
+    }
+    lane.page = null;
+    await savePage(page);
+    updatePage(page);
+  }
+  lane.page = null;
+  lanes = lanes.filter((l) => l !== lane);
+  lane.worker?.terminate();
+  if (!lanes.length) keepAwake(false);
+  renderStatus();
+}
+
+async function recognize(lane, canvas) {
+  const { data } = await lane.worker.recognize(flatten(canvas));
+  return BookText.fromTesseract(data);
+}
+const readsWell = (text, confidence) => confidence >= 65 && BookText.countWords(text) >= FEW_WORDS;
+
+// Cameras held flat over a book often record the wrong orientation. Tries the
+// other three on a small copy; returns 0 when none reads well.
+async function findTurns(lane, bitmap) {
+  for (const turns of [1, 3, 2]) {
+    const { text, confidence } = await recognize(lane, draw(bitmap, { max: 1800, turns }));
+    if (readsWell(text, confidence)) return turns;
+  }
+  return 0;
+}
+
+// Runs the optional local hook with the per-document shape it was built for.
+async function enhance(page, photo, text, confidence, lang) {
+  const content = BookText.parsePage(text).map((b) => ({ ...b, page: 1, confidence }));
+  const result = {
+    source: page.name,
+    type: "image",
+    metadata: {
+      pages: 1, fileSizeBytes: photo.size, mimeType: photo.type, extractedAt: new Date().toISOString(),
+      ocrEngine: "tesseract.js@5", language: lang, averageConfidence: confidence, blockCount: content.length,
+    },
+    content,
+    plainText: text,
+  };
+  const before = JSON.stringify(content);
+  const entry = { id: page.id, file: photo, name: page.name, size: photo.size, type: photo.type, status: "ai", progress: 0, result };
+  try {
+    const after = await window.textExtractor.postProcess(result, entry);
+    if (!after?.content || JSON.stringify(after.content) === before) return text;
+    return after.content
+      .map((b) =>
+        b.type === "heading" ? "#".repeat(b.level || 1) + " " + b.text
+        : b.type === "list" ? b.items.map((i) => "- " + i).join("\n")
+        : b.text
+      )
+      .join("\n\n");
+  } catch (err) {
+    console.warn("postProcess hook failed, keeping the OCR text:", err);
+    return text;
+  }
+}
+
+async function keepAwake(on) {
+  try {
+    if (on && !wakeLock) {
+      wakeLock = await navigator.wakeLock?.request("screen");
+      wakeLock?.addEventListener("release", () => (wakeLock = null));
+      if (!lanes.length) wakeLock?.release();
+    } else if (!on) await wakeLock?.release();
+  } catch {
+    // The screen may dim; reading carries on when the tab is visible again.
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && lanes.length) keepAwake(true);
 });
 
-function refreshPreview() {
-  if (state.results.length === 0) {
-    previewSection.hidden = true;
-    return;
-  }
-  // Structured
-  paneStructured.innerHTML = "";
-  for (const res of state.results) {
-    const wrap = document.createElement("div");
-    wrap.className = "structured-doc";
-    const title = document.createElement("div");
-    title.className = "doc-title";
-    title.textContent = res.source + " · " + res.metadata.pages + " page(s) · avg conf " + (res.metadata.averageConfidence ?? "—");
-    wrap.appendChild(title);
-    let lastPage = null;
-    for (const block of res.content) {
-      if (lastPage !== null && block.page !== lastPage) {
-        const marker = document.createElement("div");
-        marker.className = "block-page-marker";
-        marker.textContent = "Page " + block.page;
-        wrap.appendChild(marker);
-      }
-      lastPage = block.page;
-      const el = renderBlock(block);
-      if (el) wrap.appendChild(el);
-    }
-    paneStructured.appendChild(wrap);
-  }
-  // JSON
-  const exportPayload = buildExportPayload();
-  paneJson.textContent = JSON.stringify(exportPayload, null, 2);
-  // Plain
-  panePlain.textContent = state.results.map((r) => "=== " + r.source + " ===\n\n" + r.plainText).join("\n\n\n");
+function requeue(page) {
+  page.rev++;
+  Object.assign(page, { status: "waiting", progress: 0, text: "", confidence: 0, edited: false, approved: false, error: "" });
+  savePage(page);
+  updatePage(page);
+  read();
 }
 
-function renderBlock(block) {
-  if (block.type === "heading") {
-    const el = document.createElement(block.level === 1 ? "h2" : "h3");
-    el.className = "block-heading-" + block.level;
-    el.textContent = block.text;
-    return el;
+// --------- Rendering ---------
+const STATES = { waiting: "Waiting", reading: "Reading", done: "Read", check: "Check", failed: "Failed" };
+const tileState = (p) => (checkReason(p) ? "check" : p.status);
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+let analysis = { pages: [], issues: [] };
+
+const forText = () => pages.map((p) => ({ id: p.id, text: p.text, read: isRead(p) }));
+
+let queued = false;
+function updatePage(p) {
+  updateTile(p);
+  if (current === p) renderViewerState();
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => {
+    queued = false;
+    renderAll(false);
+  });
+}
+
+function renderAll(grid = true) {
+  const some = pages.length > 0;
+  document.body.classList.toggle("has-pages", some);
+  $("intro").hidden = some;
+  $("work").hidden = !some && !intake;
+  $("newBookBtn").hidden = !some;
+  analysis = BookText.analyse(forText());
+  if (grid) renderGrid();
+  else for (const p of pages) updateTile(p);
+  renderIssues();
+  renderStatus();
+  if (view === "document") renderDocument();
+}
+
+function thumbUrl(p) {
+  let t = thumbUrls.get(p.id);
+  if (!t || t.blob !== p.thumb) {
+    if (t) URL.revokeObjectURL(t.url);
+    t = { blob: p.thumb, url: URL.createObjectURL(p.thumb) };
+    thumbUrls.set(p.id, t);
   }
-  if (block.type === "paragraph") {
-    const el = document.createElement("p");
-    el.className = "block-paragraph";
-    el.textContent = block.text;
-    return el;
-  }
-  if (block.type === "list") {
-    const el = document.createElement("ul");
-    el.className = "block-list";
-    for (const item of block.items) {
-      const li = document.createElement("li");
-      li.textContent = item;
-      el.appendChild(li);
+  return t.url;
+}
+
+const tiles = new Map();
+function renderGrid() {
+  const only = $("filterCheck").checked;
+  const shown = pages.filter((p) => !only || ["check", "failed"].includes(tileState(p)));
+  const items = shown.map((p) => {
+    let li = tiles.get(p.id);
+    if (!li) {
+      li = document.createElement("li");
+      li.dataset.id = p.id;
+      li.draggable = true;
+      li.innerHTML =
+        '<button type="button" class="tile"><span class="tile-photo"><img alt="" loading="lazy" draggable="false" /></span>' +
+        '<span class="tile-row"><span class="tile-number"></span><span class="tile-state"></span></span></button>';
+      tiles.set(p.id, li);
     }
-    return el;
+    return li;
+  });
+  $("grid").replaceChildren(...items);
+  for (const id of [...tiles.keys()]) {
+    if (pages.some((p) => p.id === id)) continue;
+    tiles.delete(id);
+    const t = thumbUrls.get(id);
+    if (t) URL.revokeObjectURL(t.url);
+    thumbUrls.delete(id);
   }
-  return null;
+  shown.forEach(updateTile);
+}
+
+function updateTile(p) {
+  const li = tiles.get(p.id);
+  if (!li) return;
+  const index = pages.indexOf(p);
+  const state = tileState(p);
+  const printed = analysis.pages.find((a) => a.id === p.id)?.number;
+  const button = li.firstElementChild;
+  button.dataset.state = state;
+  const img = li.querySelector("img");
+  const url = thumbUrl(p);
+  if (img.src !== url) img.src = url;
+  li.querySelector(".tile-number").textContent = index + 1 + (printed != null ? ` · p. ${printed}` : "");
+  li.querySelector(".tile-state").textContent = state === "reading" ? Math.round(p.progress * 100) + "%" : STATES[state];
+}
+
+function renderIssues() {
+  const list = $("issues");
+  // Gaps while pages are still being read are usually just unread pages.
+  const settled = !intake && pages.every((p) => p.status === "done" || p.status === "failed");
+  const issues = settled ? analysis.issues : [];
+  list.hidden = !issues.length;
+  list.replaceChildren(
+    ...issues.map((i) => {
+      const li = document.createElement("li");
+      const at = pages.findIndex((p) => p.id === i.id) + 1;
+      const text =
+        i.type === "missing"
+          ? `${plural(i.count, "page seems", "pages seem")} to be missing between p. ${i.from} and p. ${i.to}.`
+          : i.type === "duplicate"
+          ? `Page ${i.number} appears twice.`
+          : `Page ${i.to} comes after p. ${i.from}. The order may be wrong.`;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn quiet";
+      b.textContent = `Open photo ${at}`;
+      b.addEventListener("click", () => openViewer(pages[at - 1]));
+      li.append(text, b);
+      return li;
+    })
+  );
+}
+
+function renderStatus() {
+  const n = pages.length;
+  const read = pages.filter(isRead).length;
+  const failed = pages.filter((p) => p.status === "failed").length;
+  const check = pages.filter(checkReason).length;
+  const left = n - read - failed;
+  const parts = [];
+  if (intake) parts.push(`Adding ${Math.min(intake.done + 1, intake.total)} of ${intake.total}`);
+  parts.push(left ? `${read} of ${n} pages read` : plural(read, "page read", "pages read"));
+  if (check) parts.push(`${check} to check`);
+  if (failed) parts.push(`${failed} failed`);
+  if (paused && left) parts.push("paused");
+  const line = parts.join(", ");
+  if ($("statusLine").textContent !== line) $("statusLine").textContent = line;
+  $("progress").value = n ? (read + failed) / n : 0;
+  $("progress").hidden = !left && !intake;
+  $("pauseBtn").hidden = !left;
+  $("pauseBtn").textContent = paused ? "Resume" : "Pause";
+  $("filterRow").hidden = !check && !failed && !$("filterCheck").checked;
+}
+
+function compiled() {
+  return BookText.compile(forText(), { markers: book.markers });
+}
+
+function renderDocument() {
+  const out = compiled();
+  const nodes = out.blocks.map((b) => {
+    const tag = { heading: b.level === 1 ? "h2" : "h3", list: "ul" }[b.type] || "p";
+    const el = document.createElement(tag);
+    if (b.type === "list") {
+      el.append(...b.items.map((i) => Object.assign(document.createElement("li"), { textContent: i })));
+    } else el.textContent = b.text;
+    if (b.type === "gap" || b.type === "marker") el.className = b.type;
+    return el;
+  });
+  $("doc").replaceChildren(...nodes);
+  const unread = pages.filter((p) => !isRead(p)).length;
+  const words = BookText.countWords(BookText.toPlain(BookText.compile(forText(), { markers: false }))).toLocaleString();
+  $("docInfo").textContent =
+    `${words} words from ${plural(pages.length - unread, "page", "pages")}.` +
+    (unread ? ` ${plural(unread, "page is", "pages are")} not read yet and marked in the text.` : "");
+}
+
+function showView(name, focus) {
+  view = name;
+  for (const [tab, pane, key] of [["tabPages", "panePages", "pages"], ["tabDocument", "paneDocument", "document"]]) {
+    const on = key === name;
+    $(tab).setAttribute("aria-selected", on);
+    $(tab).tabIndex = on ? 0 : -1;
+    $(pane).hidden = !on;
+    if (on && focus) $(tab).focus();
+  }
+  if (name === "document") renderDocument();
+}
+
+function notice(text) {
+  $("notice").textContent = text;
+  $("notice").hidden = !text;
+}
+
+let toastTimer;
+function toast(text, action, onAction) {
+  clearTimeout(toastTimer);
+  $("toastText").textContent = text;
+  $("toastAction").hidden = !action;
+  $("toastAction").textContent = action || "";
+  $("toastAction").onclick = () => {
+    $("toast").hidden = true;
+    onAction?.();
+  };
+  $("toast").hidden = false;
+  toastTimer = setTimeout(() => ($("toast").hidden = true), action ? 8000 : 5000);
+}
+
+// --------- Page viewer ---------
+let viewerUrl = null;
+
+async function openViewer(page) {
+  if (!page) return;
+  flushEdit();
+  current = page;
+  if (!$("viewer").open) $("viewer").showModal();
+  $("viewerPhoto").classList.remove("zoomed");
+  renderViewerState();
+  await showPhoto(page);
+}
+
+async function showPhoto(page) {
+  const photo = await loadPhoto(page.id).catch(() => null);
+  if (current !== page) return;
+  if (viewerUrl) URL.revokeObjectURL(viewerUrl);
+  viewerUrl = photo ? URL.createObjectURL(photo) : null;
+  $("viewerImg").src = viewerUrl || thumbUrl(page);
+  $("viewerImg").alt = `Photo of page ${pages.indexOf(page) + 1}`;
+}
+
+function renderViewerState() {
+  const p = current;
+  const index = pages.indexOf(p);
+  if (index < 0) return;
+  $("viewerTitle").textContent = `${index + 1} of ${pages.length}`;
+  $("prevBtn").disabled = index === 0;
+  $("nextBtn").disabled = index === pages.length - 1;
+  const input = $("viewerInput");
+  input.disabled = p.status === "waiting" || p.status === "reading";
+  input.placeholder = { waiting: "Waiting to be read", reading: "Reading", failed: "Type the text here, or read the page again" }[p.status] || "";
+  if (input.value !== p.text) input.value = p.text;
+  const reason = p.status === "failed" ? `This page could not be read. ${p.error}` : checkReason(p);
+  $("viewerCheck").hidden = !reason;
+  $("viewerReason").textContent = reason;
+  $("approveBtn").hidden = p.status === "failed";
+  if (document.activeElement !== $("positionInput")) $("positionInput").value = index + 1;
+  $("positionInput").max = pages.length;
+}
+
+let editTimer;
+let pendingEdit = null;
+function flushEdit() {
+  clearTimeout(editTimer);
+  if (!pendingEdit) return;
+  const p = pendingEdit;
+  pendingEdit = null;
+  savePage(p);
+  updatePage(p);
+}
+window.addEventListener("pagehide", flushEdit);
+$("viewerInput").addEventListener("input", () => {
+  Object.assign(current, { text: $("viewerInput").value, edited: true, status: "done" });
+  pendingEdit = current;
+  clearTimeout(editTimer);
+  editTimer = setTimeout(flushEdit, 500);
+});
+
+function step(delta) {
+  openViewer(pages[pages.indexOf(current) + delta]);
+}
+const confirmLoss = (p) => !p.edited || confirm("This replaces the text you edited on this page. Continue?");
+
+// Re-encodes the open page's photo and sends it back for reading.
+async function changePhoto(page, canvas) {
+  page.thumb = await toJpeg(draw(canvas, { max: 360 }), 0.75);
+  const photo = await toJpeg(canvas, 0.85);
+  page.rev++;
+  await savePhoto(page, photo);
+  requeue(page);
+  if (current === page) await showPhoto(page);
+}
+
+async function withPhoto(page, work) {
+  if (!confirmLoss(page)) return;
+  try {
+    const photo = await loadPhoto(page.id);
+    if (!photo) throw new Error("photo not stored");
+    const src = await createImageBitmap(photo);
+    await work(src);
+    src.close();
+  } catch (err) {
+    console.error(err);
+    toast("That did not work. Replace the photo and try again.");
+  }
+}
+
+function movePage(page, to) {
+  const from = pages.indexOf(page);
+  to = Math.max(0, Math.min(pages.length - 1, to));
+  if (from < 0 || from === to) return;
+  pages.splice(from, 1);
+  pages.splice(to, 0, page);
+  saveBook();
+  renderAll();
+}
+
+async function deletePage(page) {
+  const index = pages.indexOf(page);
+  const photo = await loadPhoto(page.id).catch(() => null);
+  const run = generation;
+  pages.splice(index, 1);
+  await erasePage(page.id);
+  await saveBook();
+  if (pages.length) openViewer(pages[Math.min(index, pages.length - 1)]);
+  else $("viewer").close();
+  renderAll();
+  toast(`Page ${index + 1} deleted.`, "Undo", async () => {
+    if (run !== generation) return;
+    page.rev++;
+    if (page.status === "reading") page.status = "waiting";
+    pages.splice(Math.min(index, pages.length), 0, page);
+    if (photo) await savePhoto(page, photo);
+    await saveBook();
+    renderAll();
+    read();
+    if ($("viewer").open) openViewer(page);
+  });
+}
+
+$("prevBtn").addEventListener("click", () => step(-1));
+$("nextBtn").addEventListener("click", () => step(1));
+$("closeBtn").addEventListener("click", () => $("viewer").close());
+$("viewer").addEventListener("close", () => {
+  flushEdit();
+  const li = current && tiles.get(current.id);
+  current = null;
+  renderAll();
+  li?.firstElementChild.focus();
+});
+$("viewer").addEventListener("keydown", (e) => {
+  if (e.target.matches("textarea, input")) return;
+  if (e.key === "ArrowLeft") step(-1);
+  if (e.key === "ArrowRight") step(1);
+});
+$("viewerImg").addEventListener("click", () => $("viewerPhoto").classList.toggle("zoomed"));
+$("approveBtn").addEventListener("click", () => {
+  current.approved = true;
+  savePage(current);
+  updatePage(current);
+});
+$("rotateBtn").addEventListener("click", () => {
+  const page = current;
+  withPhoto(page, (src) => changePhoto(page, draw(src, { turns: 1 })));
+});
+$("splitBtn").addEventListener("click", () => {
+  const page = current;
+  withPhoto(page, async (src) => {
+    const [left, right] = halves(src);
+    await changePhoto(page, left);
+    await addPage(right, page.name, {}, pages.indexOf(page) + 1);
+    renderAll();
+    renderViewerState();
+  });
+});
+$("replaceBtn").addEventListener("click", () => $("replaceInput").click());
+$("replaceInput").addEventListener("change", async (e) => {
+  const page = current;
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file || !page || !confirmLoss(page)) return;
+  try {
+    const src = await decode(file);
+    page.name = file.name;
+    await changePhoto(page, draw(src));
+    src.close();
+  } catch (err) {
+    console.error(err);
+    toast("That photo could not be opened. Try a JPG.");
+  }
+});
+$("rereadBtn").addEventListener("click", () => confirmLoss(current) && requeue(current));
+$("positionInput").addEventListener("change", (e) => {
+  const to = Number(e.target.value);
+  if (to >= 1) movePage(current, Math.round(to) - 1);
+  e.target.blur();
+  renderViewerState();
+});
+$("deleteBtn").addEventListener("click", () => deletePage(current));
+
+// --------- Grid: open and drag to reorder ---------
+let dragged = null;
+$("grid").addEventListener("click", (e) => {
+  const li = e.target.closest("li");
+  if (li) openViewer(pages.find((p) => p.id === li.dataset.id));
+});
+$("grid").addEventListener("dragstart", (e) => {
+  const li = e.target.closest("li");
+  dragged = pages.find((p) => p.id === li?.dataset.id);
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/plain", "");
+  li?.classList.add("dragging");
+});
+$("grid").addEventListener("dragover", (e) => {
+  if (!dragged) return;
+  e.preventDefault();
+  const over = e.target.closest("li");
+  for (const li of $("grid").children) li.classList.toggle("drop-here", li === over);
+});
+$("grid").addEventListener("drop", (e) => {
+  const li = e.target.closest("li");
+  if (!dragged || !li) return;
+  e.preventDefault();
+  movePage(dragged, pages.findIndex((p) => p.id === li.dataset.id));
+});
+$("grid").addEventListener("dragend", () => {
+  dragged = null;
+  for (const li of $("grid").children) li.classList.remove("dragging", "drop-here");
+});
+
+// --------- Adding: buttons and drop anywhere on the page ---------
+$("browseBtn").addEventListener("click", () => $("fileInput").click());
+$("cameraBtn").addEventListener("click", () => $("cameraInput").click());
+for (const id of ["fileInput", "cameraInput"]) {
+  $(id).addEventListener("change", (e) => {
+    addFiles([...e.target.files]);
+    e.target.value = "";
+  });
+}
+const hasFiles = (e) => e.dataTransfer?.types.includes("Files");
+document.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  $("dropZone").classList.add("dragging");
+});
+document.addEventListener("dragleave", (e) => {
+  if (!e.relatedTarget) $("dropZone").classList.remove("dragging");
+});
+document.addEventListener("drop", (e) => {
+  $("dropZone").classList.remove("dragging");
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  addFiles([...e.dataTransfer.files]);
+});
+
+// --------- Book details and controls ---------
+for (const [id, key] of [["titleInput", "title"], ["authorInput", "author"]]) {
+  $(id).addEventListener("input", (e) => {
+    book[key] = e.target.value.trim();
+    saveBook();
+  });
+}
+$("langSelect").addEventListener("change", (e) => {
+  book.lang = e.target.value;
+  localStorage.setItem("textExtractor.lastLang", book.lang);
+  saveBook();
+  const again = pages.filter((p) => (p.status === "done" && !p.edited && p.confidence < 100) || p.status === "reading");
+  if (!again.length) return;
+  const name = e.target.selectedOptions[0].text;
+  toast(`New pages will be read in ${name}.`, `Read ${plural(again.length, "page", "pages")} again`, () =>
+    again.filter((p) => pages.includes(p) && !p.edited).forEach(requeue)
+  );
+});
+$("layoutSelect").addEventListener("change", (e) => {
+  book.layout = e.target.value;
+  localStorage.setItem("textExtractor.layout", book.layout);
+  saveBook();
+});
+$("markersCheck").addEventListener("change", (e) => {
+  book.markers = e.target.checked;
+  saveBook();
+  renderDocument();
+});
+$("filterCheck").addEventListener("change", renderGrid);
+$("pauseBtn").addEventListener("click", () => {
+  paused = !paused;
+  renderStatus();
+  read();
+});
+$("tabPages").addEventListener("click", () => showView("pages"));
+$("tabDocument").addEventListener("click", () => showView("document"));
+document.querySelector(".tabs").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") showView(view === "pages" ? "document" : "pages", true);
+});
+
+$("newBookBtn").addEventListener("click", async () => {
+  if (!confirm("Start a new book? This removes the current photos and text from this device. Download the document first if you need it.")) return;
+  generation++;
+  pages = [];
+  intake = null;
+  paused = false;
+  memoryPhotos.clear();
+  book = defaults();
+  $("filterCheck").checked = false;
+  $("toast").hidden = true;
+  notice("");
+  await write(["book", "pages", "photos"], (tx) => ["book", "pages", "photos"].forEach((s) => tx.objectStore(s).clear()));
+  fillDetails();
+  showView("pages");
+  renderAll();
+});
+
+function fillDetails() {
+  $("titleInput").value = book.title;
+  $("authorInput").value = book.author;
+  $("langSelect").value = book.lang;
+  $("layoutSelect").value = book.layout;
+  $("markersCheck").checked = book.markers;
 }
 
 // --------- Export ---------
-function buildExportPayload() {
-  const clean = state.results.map((r) => {
-    const { _id, ...rest } = r;
-    return rest;
-  });
-  if (clean.length === 1) return clean[0];
-  return {
-    batch: true,
-    extractedAt: new Date().toISOString(),
-    documentCount: clean.length,
-    documents: clean,
-  };
-}
-
-exportBtn.addEventListener("click", () => {
-  const payload = buildExportPayload();
-  const blob = new Blob([JSON.stringify(payload, null, 2)], {
-    type: "application/json",
-  });
-  const url = URL.createObjectURL(blob);
+function save(content, type, ext) {
+  const name = (book.title || "book").replace(/[\\/:*?"<>|]+/g, " ").trim() || "book";
   const a = document.createElement("a");
-  const baseName =
-    state.results.length === 1
-      ? state.results[0].source.replace(/\.[^.]+$/, "")
-      : "extracted-" + new Date().toISOString().slice(0, 10);
-  a.href = url;
-  a.download = baseName + ".json";
-  document.body.appendChild(a);
+  a.href = URL.createObjectURL(new Blob([content], { type: type + ";charset=utf-8" }));
+  a.download = name + ext;
   a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+$("saveMd").addEventListener("click", () => save(BookText.toMarkdown(compiled(), book), "text/markdown", ".md"));
+$("saveTxt").addEventListener("click", () => save(BookText.toPlain(compiled(), book), "text/plain", ".txt"));
+$("saveJson").addEventListener("click", () => {
+  const { pages: clean } = BookText.analyse(forText());
+  const payload = {
+    title: book.title,
+    author: book.author,
+    language: book.lang,
+    exportedAt: new Date().toISOString(),
+    pages: clean.map((c, i) => ({
+      photo: i + 1,
+      page: c.number,
+      read: c.read,
+      confidence: c.read ? pages[i].confidence : null,
+      edited: pages[i].edited,
+      content: c.blocks,
+    })),
+    text: BookText.toPlain(compiled()),
+  };
+  save(JSON.stringify(payload, null, 2), "application/json", ".json");
+});
+$("copyBtn").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(BookText.toMarkdown(compiled(), book));
+    toast("Copied.");
+  } catch {
+    toast("Copying is blocked in this browser. Download the file instead.");
+  }
 });
 
-// --------- Expose internals to optional local enhancer ---------
-// Allows local-enhance.js (gitignored) to update UI progress and re-render
-// the preview after async post-processing. Harmless in the public build.
-window.textExtractor.updateEntry = updateFileRow;
-window.textExtractor.refreshPreview = refreshPreview;
+// --------- Hooks used by local-enhance.js ---------
+window.textExtractor.updateEntry = () => {};
+window.textExtractor.refreshPreview = () => renderAll();
 
+// --------- Start: restore the saved book ---------
+(async function start() {
+  try {
+    db = await openDb();
+    const saved = await transact(["book"], "readonly", (tx) => tx.objectStore("book").get("current"));
+    const stored = await transact(["pages"], "readonly", (tx) => tx.objectStore("pages").getAll());
+    if (saved) book = { ...book, ...saved };
+    const rank = new Map(book.order.map((id, i) => [id, i]));
+    pages = stored
+      .map((p) => ({ ...p, progress: 0 }))
+      .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity));
+  } catch (err) {
+    storageFailed(err);
+  }
+  fillDetails();
+  renderAll();
+  markReady();
+  // Give local-enhance.js, loaded after this file, time to install its hook.
+  if (document.readyState === "complete") read();
+  else window.addEventListener("load", read);
+})();

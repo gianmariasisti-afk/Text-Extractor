@@ -1,77 +1,71 @@
 # Text Extractor
 
-Turn images and PDFs into structured, LLM-ready JSON — entirely in your browser. No uploads, no backend, no tracking.
+Photograph the pages of a book and get one continuous document, ready to use as reference material for a project. Everything runs in your browser.
 
-## What it does
+## How it works
 
-Drag in images or PDFs, and the app extracts their text content, detects structure (headings, paragraphs, lists), and exports a clean JSON file optimized for language model ingestion.
+1. Enter the title, pick the language of the book, and say whether each photo shows one page or two facing pages.
+2. Add photos (JPG, PNG, HEIC, WebP) or a PDF. On a phone you can take them directly. Reading starts at once.
+3. Check the pages marked **Check**: the photo sits next to its text, which you can edit.
+4. Open **Document** and download it as Markdown, plain text or JSON.
 
-- **Smart PDF handling** — native text extraction first (instant, perfect quality), OCR fallback only for scanned pages
-- **OCR via Tesseract.js** — English, Italian, French, German, Spanish, Portuguese, and bilingual combinations
-- **Structure detection** — headings via line-height heuristics, list detection via bullet patterns
-- **LLM-ready output** — per-block page references, confidence scores, average confidence per document
-- **100% client-side** — nothing ever leaves your browser
+The book is saved in your browser as you go. You can close the tab and carry on later in the same browser.
 
-## Output format
+## What it does to the text
 
-```json
-{
-  "source": "book-page.jpg",
-  "type": "image",
-  "metadata": {
-    "pages": 1,
-    "extractedAt": "2026-04-11T10:00:00.000Z",
-    "ocrEngine": "tesseract.js@5",
-    "language": "eng",
-    "averageConfidence": 89,
-    "blockCount": 12
-  },
-  "content": [
-    { "type": "heading", "level": 1, "text": "Chapter 1", "page": 1, "confidence": 94 },
-    { "type": "paragraph", "text": "...", "page": 1, "confidence": 89 },
-    { "type": "list", "items": ["..."], "page": 1, "confidence": 85 }
-  ],
-  "plainText": "..."
-}
-```
+- Evens out shadows before reading, and turns sideways photos upright
+- Rejoins words and sentences split across lines and pages
+- Leaves out page numbers and running headers
+- Adds page references such as `[p. 42]`, which you can switch off
+- Warns when a page seems to be missing, repeated or out of order, based on the printed page numbers
+- Marks photos that have not been read, so a gap is never silent
 
-When multiple files are extracted at once, they are bundled into a `documents: [...]` array.
+## Limits
+
+- Footnotes stay where they appear on the page, inside the main text.
+- Tables, formulas and handwriting are not handled.
+- One book at a time. Starting a new book removes the current one from the browser.
+- The missing-page warning needs printed page numbers that can be read.
+
+## Tips for photos
+
+One page per photo, held flat, filling the frame, in even light. Add photos in one batch: they are sorted by file name, which follows shooting order on most cameras.
 
 ## Run locally
 
-No build step. No dependencies to install.
+No build step. Open `index.html`, or serve the folder:
 
 ```bash
-# Option 1: just double-click index.html
-open index.html
-
-# Option 2: serve it with a local HTTP server (recommended)
 python3 -m http.server 8000
-# then open http://localhost:8000
 ```
 
-## Deploy
+Run the tests for the text logic (Node 20 or later):
 
-Because it's a pure static site, you can host it for free on:
+```bash
+node --test
+```
 
-- [Cloudflare Pages](https://pages.cloudflare.com/)
-- [Netlify](https://netlify.com/)
-- [Vercel](https://vercel.com/)
-- [GitHub Pages](https://pages.github.com/)
+## Files
 
-Just upload the three files (`index.html`, `styles.css`, `app.js`). HTTPS is required for the app to work (it uses `crypto.randomUUID`, which only runs in secure contexts).
+| File | Purpose |
+| --- | --- |
+| `index.html`, `styles.css` | Interface |
+| `app.js` | Photos, storage, OCR, page review, export |
+| `book.js` | Text logic: paragraphs, headers, page numbers, joining pages |
+| `tests/` | Tests for `book.js` |
 
-## Stack
+A static host needs `index.html`, `styles.css`, `app.js` and `book.js`.
 
-- Plain HTML / CSS / JavaScript — no framework, no build step
-- [PDF.js](https://mozilla.github.io/pdf.js/) for PDF rendering and native text extraction
-- [Tesseract.js](https://tesseract.projectnaptha.com/) for OCR
-- Apple-style UI: SF font stack, glass morphism, dark mode, smooth transitions
+[Tesseract.js](https://tesseract.projectnaptha.com/), [PDF.js](https://mozilla.github.io/pdf.js/) and [heic-to](https://github.com/hoppergee/heic-to) load from jsDelivr when first needed, so the first use requires a connection.
+
+### Optional local hook
+
+`local-enhance.js` (gitignored) can replace `window.textExtractor.postProcess(result, entry)` to correct each page after OCR, for example with an AI model. The hook now runs once per page. The public version does nothing here.
 
 ## Privacy
 
-Every file you drop is processed locally in your browser. No file is ever uploaded to any server. No analytics, no tracking.
+Photos and text stay in your browser. No uploads, no analytics.
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT, see [LICENSE](./LICENSE).

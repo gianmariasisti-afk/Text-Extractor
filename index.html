@@ -3,108 +3,131 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="description" content="Photograph the pages of a book and get one continuous text document. Runs in your browser." />
   <title>Text Extractor</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="app">
-    <header class="hero">
-      <div class="hero-badge">LLM-ready</div>
-      <h1>Text Extractor</h1>
-      <p class="subtitle">Turn images and PDFs into structured JSON your language model will actually understand.</p>
-    </header>
+  <header class="topbar">
+    <span class="brand">Text Extractor</span>
+    <button type="button" class="btn quiet" id="newBookBtn" hidden>New book</button>
+  </header>
 
-    <section class="drop-card" id="dropZone">
-      <input type="file" id="fileInput" accept="image/*,application/pdf" multiple hidden />
-      <div class="drop-inner">
-        <div class="drop-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3v12" />
-            <path d="m7 8 5-5 5 5" />
-            <path d="M20 21H4a1 1 0 0 1-1-1v-4" />
-            <path d="M21 16v4a1 1 0 0 1-1 1" />
-          </svg>
-        </div>
-        <h2>Drop files here</h2>
-        <p>or <button type="button" class="link-btn" id="browseBtn">browse</button> — images or PDFs, up to any size</p>
-        <div class="format-chips">
-          <span>PNG</span>
-          <span>JPG</span>
-          <span>PDF</span>
-          <span>HEIC</span>
-          <span>WEBP</span>
-        </div>
-      </div>
+  <main>
+    <p class="notice" id="notice" role="alert" hidden></p>
+
+    <section class="intro" id="intro">
+      <h1>Photograph a book. Get one document.</h1>
+      <p>Add a photo of each page. The text is read, cleaned and joined in order, ready to use as reference for a project.</p>
     </section>
 
-    <section class="files-section" id="filesSection" hidden>
-      <div class="section-header">
-        <h3>Files</h3>
-      </div>
-      <ul class="file-list" id="fileList"></ul>
-      <div class="actions">
-        <button type="button" class="btn-primary" id="processBtn">
-          <span class="btn-label">Extract text</span>
-        </button>
-        <button type="button" class="btn-secondary" id="exportBtn" disabled>
-          Export JSON
-        </button>
-        <button type="button" class="btn-ghost" id="clearBtn">Clear</button>
-      </div>
+    <section class="setup" aria-label="Book details">
+      <label class="field wide">Book title
+        <input type="text" id="titleInput" autocomplete="off" />
+      </label>
+      <label class="field wide">Author
+        <input type="text" id="authorInput" autocomplete="off" />
+      </label>
+      <label class="field">Language of the book
+        <select id="langSelect">
+          <option value="eng">English</option>
+          <option value="fra">French</option>
+          <option value="deu">German</option>
+          <option value="ita">Italian</option>
+          <option value="por">Portuguese</option>
+          <option value="spa">Spanish</option>
+        </select>
+      </label>
+      <label class="field">Each photo shows
+        <select id="layoutSelect">
+          <option value="single">One page</option>
+          <option value="spread">Two facing pages</option>
+        </select>
+      </label>
     </section>
 
-    <section class="preview-section" id="previewSection" hidden>
-      <div class="section-header">
-        <h3>Preview</h3>
-        <div class="preview-tabs">
-          <button type="button" class="tab active" data-tab="structured">Structured</button>
-          <button type="button" class="tab" data-tab="json">JSON</button>
-          <button type="button" class="tab" data-tab="plain">Plain text</button>
+    <section class="add" id="dropZone" aria-label="Add pages">
+      <input type="file" id="fileInput" accept="image/*,.heic,.heif,application/pdf" multiple hidden />
+      <input type="file" id="cameraInput" accept="image/*" capture="environment" hidden />
+      <div class="add-buttons">
+        <button type="button" class="btn primary" id="browseBtn">Add photos</button>
+        <button type="button" class="btn camera-only" id="cameraBtn">Take a photo</button>
+      </div>
+      <p class="hint"><span class="drop-only">Or drop them here.</span> JPG, PNG, HEIC, WebP and PDF.</p>
+    </section>
+
+    <section id="work" hidden>
+      <div class="status">
+        <div class="status-text">
+          <p id="statusLine" role="status"></p>
+          <button type="button" class="btn quiet" id="pauseBtn" hidden>Pause</button>
         </div>
+        <progress id="progress" max="1" value="0" aria-label="Pages read"></progress>
       </div>
-      <div class="preview-body">
-        <div class="preview-pane" id="paneStructured"></div>
-        <pre class="preview-pane" id="paneJson" hidden></pre>
-        <pre class="preview-pane" id="panePlain" hidden></pre>
+
+      <div class="tabs" role="tablist" aria-label="View">
+        <button type="button" role="tab" id="tabPages" aria-controls="panePages" aria-selected="true">Pages</button>
+        <button type="button" role="tab" id="tabDocument" aria-controls="paneDocument" aria-selected="false" tabindex="-1">Document</button>
+      </div>
+
+      <div id="panePages" role="tabpanel" aria-labelledby="tabPages">
+        <ul class="issues" id="issues" hidden></ul>
+        <label class="check" id="filterRow" hidden><input type="checkbox" id="filterCheck" /> Show only pages to check</label>
+        <ol class="grid" id="grid"></ol>
+      </div>
+
+      <div id="paneDocument" role="tabpanel" aria-labelledby="tabDocument" hidden>
+        <div class="doc-actions">
+          <button type="button" class="btn primary" id="saveMd">Download Markdown</button>
+          <button type="button" class="btn" id="copyBtn">Copy text</button>
+          <button type="button" class="btn" id="saveTxt">Plain text</button>
+          <button type="button" class="btn" id="saveJson">JSON</button>
+          <label class="check"><input type="checkbox" id="markersCheck" checked /> Include page references</label>
+        </div>
+        <p class="hint" id="docInfo"></p>
+        <article class="doc" id="doc" tabindex="0" aria-label="Book text"></article>
       </div>
     </section>
+  </main>
 
-    <footer class="footer">
-      <span>Runs entirely in your browser. Nothing is uploaded.</span>
-    </footer>
-  </div>
+  <footer>Photos are read in this browser and never uploaded. Your book is saved on this device until you start a new one.</footer>
 
-  <!-- Language picker modal — shown each time Extract text is clicked -->
-  <div class="lang-modal" id="langModal" hidden aria-hidden="true">
-    <div class="lang-modal-backdrop" id="langModalBackdrop"></div>
-    <div class="lang-modal-card" role="dialog" aria-modal="true" aria-labelledby="langModalTitle">
-      <h2 id="langModalTitle">What language is in your document?</h2>
-      <p class="lang-modal-sub">We'll configure OCR to read it correctly.</p>
-      <div class="lang-grid">
-        <button type="button" class="lang-btn" data-lang="ita">
-          <span class="lang-flag">🇮🇹</span>
-          <span class="lang-name">Italian</span>
-        </button>
-        <button type="button" class="lang-btn" data-lang="eng">
-          <span class="lang-flag">🇬🇧</span>
-          <span class="lang-name">English</span>
-        </button>
-        <button type="button" class="lang-btn" data-lang="fra">
-          <span class="lang-flag">🇫🇷</span>
-          <span class="lang-name">French</span>
-        </button>
-        <button type="button" class="lang-btn" data-lang="spa">
-          <span class="lang-flag">🇪🇸</span>
-          <span class="lang-name">Spanish</span>
-        </button>
-      </div>
-      <button type="button" class="lang-modal-cancel" id="langModalCancel">Cancel</button>
+  <dialog id="viewer" aria-labelledby="viewerTitle">
+    <div class="viewer-bar">
+      <button type="button" class="btn quiet" id="prevBtn">Previous</button>
+      <h2 id="viewerTitle"></h2>
+      <button type="button" class="btn quiet" id="nextBtn">Next</button>
+      <button type="button" class="btn" id="closeBtn">Close</button>
     </div>
-  </div>
+    <div class="viewer-body">
+      <div class="viewer-photo" id="viewerPhoto"><img id="viewerImg" alt="" /></div>
+      <div class="viewer-text">
+        <div class="viewer-check" id="viewerCheck" hidden>
+          <p id="viewerReason"></p>
+          <button type="button" class="btn" id="approveBtn">Text is fine</button>
+        </div>
+        <label for="viewerInput">Text on this page</label>
+        <textarea id="viewerInput" spellcheck="false"></textarea>
+        <p class="hint">Start a line with # for a heading. Leave an empty line between paragraphs. Page numbers and repeated headers are left out of the document.</p>
+      </div>
+    </div>
+    <div class="viewer-tools">
+      <button type="button" class="btn" id="rotateBtn">Rotate</button>
+      <button type="button" class="btn" id="splitBtn">Split in two</button>
+      <button type="button" class="btn" id="replaceBtn">Replace photo</button>
+      <button type="button" class="btn" id="rereadBtn">Read again</button>
+      <label class="position">Position <input type="number" id="positionInput" min="1" inputmode="numeric" /></label>
+      <button type="button" class="btn danger" id="deleteBtn">Delete page</button>
+      <input type="file" id="replaceInput" accept="image/*,.heic,.heif" hidden />
+    </div>
+  </dialog>
 
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-  <script src="config.local.js" onerror="console.info('Text Extractor: no config.local.js — running in public mode')"></script>
+  <div class="toast" id="toast" role="status" hidden><span id="toastText"></span><button type="button" class="btn quiet" id="toastAction" hidden></button></div>
+
+  <script src="config.local.js" onerror="console.info('Text Extractor: no config.local.js, running in public mode')"></script>
+  <script src="book.js"></script>
   <script src="app.js"></script>
-  <script src="local-enhance.js" onerror="console.info('Text Extractor: no local-enhance.js — AI correction disabled')"></script>
+  <script src="local-enhance.js" onerror="console.info('Text Extractor: no local-enhance.js, AI correction disabled')"></script>
 </body>
 </html>
