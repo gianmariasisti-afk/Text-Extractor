@@ -13,17 +13,20 @@ The book is saved in your browser as you go. You can close the tab and carry on 
 
 ## What it does to the text
 
-- Evens out shadows before reading, and turns sideways photos upright
+- Evens out shadows, levels lines bent by a curling page, and turns sideways photos upright
 - Rejoins words and sentences split across lines and pages
 - Leaves out page numbers and running headers
 - Adds page references such as `[p. 42]`, which you can switch off
 - Warns when a page seems to be missing, repeated or out of order, based on the printed page numbers
+- Marks pages with doubtful lines, or with a title or picture that was not read, as **Check**
 - Marks photos that have not been read, so a gap is never silent
 
 ## Limits
 
 - Footnotes stay where they appear on the page, inside the main text.
 - Tables, formulas and handwriting are not handled.
+- Ornate script titles are usually not read. The page is marked so you can type them in.
+- A few single letters or punctuation marks can be wrong on a page that is not marked.
 - One book at a time. Starting a new book removes the current one from the browser.
 - The missing-page warning needs printed page numbers that can be read.
 

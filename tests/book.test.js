@@ -114,3 +114,51 @@ test("a tall last word is not mistaken for a heading", () => {
   const l = (text, height) => ({ text, height });
   assert.equal(B.groupsToText([[l("One line here.", 10)], [l("Another line.", 10)], [l("morning.", 16)]]), "One line here.\n\nAnother line.\n\nmorning.");
 });
+
+// Builds OCR data from [x, y, text] rows; bend(x, y) moves words vertically.
+function ocr(rows, bend = () => 0) {
+  const lines = rows.map(([x0, y, text, confidence = 95, h = 28]) => {
+    let x = x0;
+    return {
+      words: text.split(" ").map((t) => {
+        const y0 = y + bend(x + t.length * 7, y);
+        const w = { text: t, confidence, bbox: { x0: x, x1: x + t.length * 14, y0, y1: y0 + h } };
+        x = w.bbox.x1 + 14;
+        return w;
+      }),
+    };
+  });
+  return { blocks: [{ paragraphs: [{ lines }] }] };
+}
+const LINE = "the boat met a storm in the north and it ran to the islet";
+const block = (from, count) => Array.from({ length: count }, (_, i) => [100, from + i * 50, LINE]);
+
+test("curl: finds the bend of a page and leaves a flat page alone", () => {
+  assert.equal(B.fitCurl(ocr(block(200, 20)), 1000, 1400), null);
+  const bend = (x, y) => 40 * ((x - 500) / 500) ** 2 * (y / 1400) + 30 * ((x - 500) / 500);
+  const shift = B.fitCurl(ocr(block(200, 20), bend), 1000, 1400);
+  for (const [x, y] of [[150, 300], [800, 700], [850, 1100]]) {
+    assert.ok(Math.abs(shift(x, y) - bend(x, y)) < 4, `${x},${y}: ${shift(x, y)} vs ${bend(x, y)}`);
+  }
+});
+
+test("OCR: reads a full stop at the margin as a hyphen, except after abbreviations", () => {
+  const rows = block(200, 5);
+  rows[1] = [100, 250, "the boat met a storm in the north and it ran to the is."];
+  rows[2] = [100, 300, "let where it met the others and the rest of the men etc."];
+  const { text } = B.fromTesseract(ocr(rows));
+  assert.match(text, /to the islet where/);
+  assert.match(text, /men etc\. the boat/);
+});
+
+test("OCR: counts garbled lines as doubts, reports empty bands, drops picture scraps", () => {
+  const rows = [...block(200, 6), [100, 500, "thw bqat mzt storn nortn", 30], [100, 900, "i a E ri o n", 30], ...block(950, 4)];
+  const r = B.fromTesseract(ocr(rows));
+  assert.equal(r.doubts, 1);
+  assert.equal(r.gaps.length, 1);
+  assert.doesNotMatch(r.text, /bqat|ri o/);
+});
+
+test("a signature at the end of a page does not run into the next page", () => {
+  assert.equal(md([page(1, "Mario Rossi"), page(2, "Next chapter.")], { markers: false }), "Mario Rossi\n\nNext chapter.");
+});

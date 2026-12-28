@@ -91,8 +91,96 @@
     return groups;
   }
 
+  // --------- Page curl ---------
+  // Solves the small symmetric system A·c = b by elimination.
+  function solve(A, b) {
+    const n = b.length;
+    const M = A.map((row, i) => [...row, b[i]]);
+    for (let i = 0; i < n; i++) {
+      let p = i;
+      for (let k = i + 1; k < n; k++) if (Math.abs(M[k][i]) > Math.abs(M[p][i])) p = k;
+      [M[i], M[p]] = [M[p], M[i]];
+      for (let k = i + 1; k < n; k++) {
+        const f = M[k][i] / M[i][i];
+        for (let j = i; j <= n; j++) M[k][j] -= f * M[i][j];
+      }
+    }
+    const c = Array(n).fill(0);
+    for (let i = n - 1; i >= 0; i--) {
+      let v = M[i][n];
+      for (let j = i + 1; j < n; j++) v -= M[i][j] * c[j];
+      c[i] = v / M[i][i];
+    }
+    return c;
+  }
+
+  // Learns how far text lines bend from the words of a first reading.
+  // Returns shift(x, y), the vertical offset of a line at x relative to the
+  // middle of the page, or null when lines are straight enough already.
+  function fitCurl(data, width, height) {
+    const lines = [];
+    let ems = [];
+    for (const block of data.blocks || [])
+      for (const par of block.paragraphs || [])
+        for (const line of par.lines || []) {
+          // Words without descenders sit on the baseline.
+          const pts = (line.words || [])
+            .filter((w) => w.confidence > 60 && w.text.length > 1 && /^[^gjpqyf,;()|_\-–—.'’"“”]+$/.test(w.text))
+            .map((w) => ({ x: (w.bbox.x0 + w.bbox.x1) / width - 1, y: w.bbox.y1, h: w.bbox.y1 - w.bbox.y0 }));
+          if (pts.length < 3) continue;
+          lines.push(pts);
+          ems = ems.concat(pts.map((p) => p.h));
+        }
+    if (lines.length < 6) return null;
+    const em = median(ems);
+    const xs = lines.flat().map((p) => p.x);
+    const ys = lines.map((l) => median(l.map((p) => p.y)) / height);
+    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const basis = (x, y) => [1, 2, 3].flatMap((k) => [x ** k, x ** k * y, x ** k * y * y]);
+
+    const n = 9;
+    let coef = Array(n).fill(0);
+    for (let round = 0; round < 6; round++) {
+      const A = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (i === j ? 0.05 : 0)));
+      const b = Array(n).fill(0);
+      lines.forEach((pts, li) => {
+        const rows = pts.map((p) => basis(p.x, ys[li]));
+        const fit = rows.map((r) => r.reduce((sum, v, i) => sum + v * coef[i], 0));
+        const base = median(pts.map((p, i) => p.y - fit[i]));
+        // Words far from the current fit count less.
+        const w = pts.map((p, i) => 1 / (1 + ((p.y - fit[i] - base) / (em * (round ? 0.15 : 1))) ** 2));
+        const total = w.reduce((a, v) => a + v, 0);
+        const mean = (get) => pts.reduce((sum, _, i) => sum + w[i] * get(i), 0) / total;
+        const my = mean((i) => pts[i].y);
+        const mr = rows[0].map((_, k) => mean((i) => rows[i][k]));
+        pts.forEach((p, i) => {
+          for (let a = 0; a < n; a++) {
+            b[a] += w[i] * (rows[i][a] - mr[a]) * (p.y - my);
+            for (let c = 0; c < n; c++) A[a][c] += w[i] * (rows[i][a] - mr[a]) * (rows[i][c] - mr[c]);
+          }
+        });
+      });
+      coef = solve(A, b);
+    }
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const shift = (x, y) =>
+      basis(clamp((2 * x) / width - 1, x0, x1), clamp(y / height, y0, y1)).reduce((sum, v, i) => sum + v * coef[i], 0);
+    let bend = 0;
+    for (const y of [y0, (y0 + y1) / 2, y1]) {
+      const at = [0, 0.25, 0.5, 0.75, 1].map((t) => shift(((x0 + (x1 - x0) * t + 1) * width) / 2, y * height));
+      bend = Math.max(bend, Math.max(...at) - Math.min(...at));
+    }
+    return bend > em * 0.4 && bend < height * 0.15 ? shift : null;
+  }
+
   const quantile = (values, q) => [...values].sort((a, b) => a - b)[Math.round((values.length - 1) * q)];
 
+  const ABBREVIATION = /(?:^|[\s(])(?:\p{L}|ecc|etc|cfr|pag|pagg|pp|cap|capp|vol|voll|art|artt|sig|dott|prof|avv|ing|mons|ca|nn|ss|sec|fig|figg|ibid|op|cit|ed|vs|usw|bzw|env|chap)\.$/iu;
+
+  // Returns {text, confidence, solid, doubts, gaps}:
+  // solid  - confidently read characters, to compare two readings
+  // doubts - lines that look like real text and were read badly
+  // gaps   - empty bands {x0, x1, y0, y1} that may hold a title nobody read
   function fromTesseract(data) {
     let rows = [];
     for (const block of data.blocks || [])
@@ -101,20 +189,30 @@
           const words = (line.words || []).filter((w) => w.text.trim());
           if (words.length) rows.push(words);
         }
+    const size = (w) => w.bbox.y1 - w.bbox.y0;
+    const mid = (w) => (w.bbox.y0 + w.bbox.y1) / 2;
+    const mean = (r) => r.reduce((sum, w) => sum + w.confidence * w.text.length, 0) / r.reduce((n, w) => n + w.text.length, 0);
 
-    // Specks from the paper's edge or the desk come out as stray one- or
-    // two-character "words" outside the text column.
-    const solid = rows.map((r) => r.filter((w) => w.confidence > 60 && w.text.length > 2)).filter((r) => r.length);
-    if (solid.length >= 4) {
-      const em = median(solid.flat().map((w) => w.bbox.y1 - w.bbox.y0));
-      const left = quantile(solid.map((r) => r[0].bbox.x0), 0.1) - em;
-      const right = quantile(solid.map((r) => r[r.length - 1].bbox.x1), 0.9) + em;
-      rows = rows.map((r) =>
-        r.filter((w) => w.text.length > 2 || (w.bbox.x1 > left && w.bbox.x0 < right && !/^[|\[\]_~]+$/.test(w.text)))
-      );
+    // The text column, taken from lines that read well. Anything wholly
+    // outside it is the facing page, the desk or the paper's edge.
+    const sure = rows.map((r) => r.filter((w) => w.confidence > 60 && w.text.length > 2)).filter((r) => r.length > 1);
+    let left = -Infinity;
+    let right = Infinity;
+    const body = median(sure.flat().map(size));
+    if (sure.length >= 4) {
+      left = quantile(sure.map((r) => r[0].bbox.x0), 0.1) - body;
+      right = quantile(sure.map((r) => r[r.length - 1].bbox.x1), 0.9) + body;
+      const speck = (w) => !w || (w.text.length === 1 && w.confidence < 60) || (/^[^\p{L}\d–—…«»]+$/u.test(w.text) && w.text.length < 3);
+      rows = rows
+        .map((r) => {
+          const kept = r.filter((w) => w.bbox.x1 > left && w.bbox.x0 < right);
+          while (kept.length && speck(kept[0])) kept.shift();
+          while (kept.length && speck(kept[kept.length - 1])) kept.pop();
+          return kept;
+        })
+        .filter((r) => r.length);
     }
 
-    const mid = (w) => (w.bbox.y0 + w.bbox.y1) / 2;
     // Tilt of the photo, so short and long lines compare fairly.
     const slope = median(
       rows.filter((r) => r.length >= 5).map((r) => {
@@ -125,28 +223,63 @@
     );
 
     const lines = [];
+    const anchors = [];
     let weight = 0;
     let score = 0;
+    let solid = 0;
+    let doubts = 0;
     for (const r of rows) {
       const text = r.map((w) => w.text).join(" ").trim();
-      const confidence = r.reduce((sum, w) => sum + w.confidence, 0) / (r.length || 1);
-      // Lines the engine itself scores as noise.
-      if (!/[\p{L}\d]/u.test(text) || confidence < 20) continue;
+      const confidence = mean(r);
+      const height = median(r.map(size));
+      const letters = (text.match(/[\p{L}\d]/gu) || []).length;
+      // Pictures come out as rows of one- and two-letter scraps.
+      const wordy = letters / r.length >= 3 && letters >= 6;
+      if (confidence >= 25) anchors.push({ y0: Math.min(...r.map((w) => w.bbox.y0)), y1: Math.max(...r.map((w) => w.bbox.y1)) });
+      // Small type is left out of the doubts: it is mostly running headers.
+      if (wordy && confidence < 70 && height > body * 0.75) doubts++;
+      // An ornate running header reads badly on every page. It stays in, so
+      // that stripRunning can recognise it by comparing pages.
+      const header = !lines.length && wordy && confidence >= 25 && height < body * 0.75;
+      if (!header && (confidence < 45 || (confidence < 60 && !wordy))) continue;
+      if (letters < 2 && !/\d/.test(text)) continue;
       const first = r[0];
       const last = r[r.length - 1];
       lines.push({
         text,
-        height: median(r.map((w) => w.bbox.y1 - w.bbox.y0)),
+        height,
         x: first.bbox.x0 + slope * mid(first),
         right: last.bbox.x1 + slope * mid(last),
         y: mid(first) - slope * first.bbox.x0,
+        full: last.bbox.x1 > right - body * 2.5,
       });
+      if (header) continue;
       weight += text.length;
       score += text.length * confidence;
+      for (const w of r) if (w.confidence > 80) solid += w.text.length;
+    }
+
+    // A faint hyphen at the margin often reads as a full stop: "sto. / rie".
+    lines.forEach((l, i) => {
+      const next = lines[i + 1];
+      if (next && l.full && /\p{L}\.$/u.test(l.text) && /^\p{Ll}/u.test(next.text) && !ABBREVIATION.test(l.text)) {
+        l.text = l.text.slice(0, -1) + "-";
+      }
+    });
+
+    const gaps = [];
+    anchors.sort((a, b) => a.y0 - b.y0);
+    for (let i = 1; i < anchors.length && right < Infinity; i++) {
+      const y0 = anchors[i - 1].y1;
+      const y1 = anchors[i].y0;
+      if (y1 - y0 > body * 3) gaps.push({ x0: Math.max(0, left), x1: right, y0, y1 });
     }
     return {
       text: groupsToText(groupLines(lines, 1.5)),
       confidence: weight ? Math.round(score / weight) : 0,
+      solid,
+      doubts,
+      gaps,
     };
   }
 
@@ -336,7 +469,10 @@
       p.blocks.forEach((b, i) => {
         const block = { ...b };
         const mark = markers && i === 0 ? label(p) : "";
-        if (i === 0 && open && b.type === "paragraph" && !/[.!?…:;][»”"’')\]\d]*$/.test(open.text)) {
+        // A short last line, such as a signature or a date, ends its page
+        // unless the next page plainly carries on in lowercase.
+        const carriesOn = open && (open.text.length >= 80 || /^\p{Ll}/u.test(b.text || ""));
+        if (i === 0 && carriesOn && b.type === "paragraph" && !/[.!?…:;][»”"’')\]\d]*$/.test(open.text)) {
           if (endsHyphenated(open.text) && /^\p{Ll}/u.test(b.text)) {
             // Finish the split word first, so the marker never lands inside it.
             const [, head, rest] = b.text.match(/^(\S+)\s*([\s\S]*)$/);
@@ -385,7 +521,7 @@
   }
 
   const api = {
-    joinLines, groupsToText, fromTesseract, fromPdfItems, parsePage,
+    joinLines, groupsToText, fromTesseract, fitCurl, fromPdfItems, parsePage,
     analyse, compile, toMarkdown, toPlain, countWords,
   };
   root.BookText = api;

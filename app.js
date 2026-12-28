@@ -58,6 +58,8 @@ function checkReason(p) {
   if (!isRead(p) || p.approved || p.edited) return "";
   if (wordCount(p) < FEW_WORDS) return "Almost no text was found. It may be a blank page, or the photo may be sideways.";
   if (p.confidence < CHECK_BELOW) return `Parts of this page were hard to read (${p.confidence}% confidence). Compare the text with the photo.`;
+  if (p.doubts) return "Some lines on this page were hard to read. Compare the text with the photo.";
+  if (p.unread) return "A title or picture on this page was not read. If it is a title, type it in.";
   return "";
 }
 
@@ -416,7 +418,7 @@ async function runLane(lane) {
       const photo = await loadPhoto(page.id);
       if (!photo) throw new Error("The photo is no longer stored on this device.");
       const bitmap = await createImageBitmap(photo);
-      let { text, confidence } = await recognize(lane, draw(bitmap));
+      let { text, confidence, doubts, unread } = await recognize(lane, draw(bitmap));
       const turns = readsWell(text, confidence) ? 0 : await findTurns(lane, bitmap);
       if (turns && !stale()) {
         // A sideways photo: store it upright and queue it again.
@@ -431,7 +433,7 @@ async function runLane(lane) {
       if (stale()) continue;
       text = await enhance(page, photo, text, confidence, lang);
       if (stale()) continue;
-      Object.assign(page, { status: "done", text, confidence, edited: false, approved: false, error: "" });
+      Object.assign(page, { status: "done", text, confidence, doubts, unread, edited: false, approved: false, error: "" });
     } catch (err) {
       console.error(page.name, err);
       if (stale()) continue;
@@ -451,9 +453,58 @@ async function runLane(lane) {
   renderStatus();
 }
 
-async function recognize(lane, canvas) {
-  const { data } = await lane.worker.recognize(flatten(canvas));
-  return BookText.fromTesseract(data);
+async function recognize(lane, canvas, passes = 3) {
+  flatten(canvas);
+  let best = null;
+  for (let pass = 1; ; pass++) {
+    const { data } = await lane.worker.recognize(canvas);
+    const reading = BookText.fromTesseract(data);
+    reading.unread = reading.gaps.some((g) => hasInk(canvas, g));
+    if (!best || reading.solid > best.solid) best = reading;
+    // Each reading of a curled page shows more precisely how it bends.
+    const shift = pass < passes && BookText.fitCurl(data, canvas.width, canvas.height);
+    if (!shift) return best;
+    straighten(canvas, shift);
+  }
+}
+
+// True when a band without text holds dark print: a title or a picture.
+// Show-through from the back of the page is paler and does not count.
+function inkIn(canvas, { x0, x1, y0, y1 }) {
+  const w = Math.max(1, Math.min(canvas.width, Math.round(x1)) - Math.round(x0));
+  const h = Math.max(1, Math.round(y1 - y0));
+  const { data } = canvas.getContext("2d").getImageData(Math.round(x0), Math.round(y0), w, h);
+  let dark = 0;
+  for (let i = 0; i < data.length; i += 4) if (data[i] < 110) dark++;
+  return dark / (w * h);
+}
+const hasInk = (canvas, gap) => inkIn(canvas, gap) > 0.004;
+
+// Slides each column of pixels so that bent lines of text become level.
+function straighten(canvas, shift) {
+  const { width: W, height: H } = canvas;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const src = ctx.getImageData(0, 0, W, H).data;
+  const out = ctx.createImageData(W, H);
+  const d = out.data.fill(255);
+  const STEP = 16;
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y += STEP) {
+      const a = shift(x, y);
+      const slope = (shift(x, y + STEP) - a) / STEP;
+      for (let k = 0; k < STEP && y + k < H; k++) {
+        const sy = y + k + a + slope * k;
+        const y0 = Math.floor(sy);
+        if (y0 < 0 || y0 + 1 >= H) continue;
+        const t = sy - y0;
+        const v = src[(y0 * W + x) * 4] * (1 - t) + src[((y0 + 1) * W + x) * 4] * t;
+        const o = ((y + k) * W + x) * 4;
+        d[o] = d[o + 1] = d[o + 2] = v;
+      }
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+  return canvas;
 }
 const readsWell = (text, confidence) => confidence >= 65 && BookText.countWords(text) >= FEW_WORDS;
 
@@ -461,7 +512,7 @@ const readsWell = (text, confidence) => confidence >= 65 && BookText.countWords(
 // other three on a small copy; returns 0 when none reads well.
 async function findTurns(lane, bitmap) {
   for (const turns of [1, 3, 2]) {
-    const { text, confidence } = await recognize(lane, draw(bitmap, { max: 1800, turns }));
+    const { text, confidence } = await recognize(lane, draw(bitmap, { max: 1800, turns }), 1);
     if (readsWell(text, confidence)) return turns;
   }
   return 0;
@@ -515,7 +566,7 @@ document.addEventListener("visibilitychange", () => {
 
 function requeue(page) {
   page.rev++;
-  Object.assign(page, { status: "waiting", progress: 0, text: "", confidence: 0, edited: false, approved: false, error: "" });
+  Object.assign(page, { status: "waiting", progress: 0, text: "", confidence: 0, doubts: 0, unread: false, edited: false, approved: false, error: "" });
   savePage(page);
   updatePage(page);
   read();
